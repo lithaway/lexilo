@@ -58,7 +58,59 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: "Lexilo v__VERSION__"
-          releaseBody: "See the assets below to download Lexilo for Linux (.deb / .AppImage)."
+          releaseBody: "See the assets below to download Lexilo for Linux (.pkg.tar.zst / .deb / .AppImage)."
           releaseDraft: true
           prerelease: false
           args: --bundles deb,appimage
+
+      - name: Build Arch Linux package (.pkg.tar.zst)
+        run: |
+          set -euo pipefail
+          VERSION=$(jq -r .version src-tauri/tauri.conf.json)
+          DEB_PATH=$(ls src-tauri/target/release/bundle/deb/lexilo_*_amd64.deb | head -n 1)
+          DEB_NAME=$(basename "$DEB_PATH")
+
+          mkdir -p arch-stage arch-dist
+          cp "$DEB_PATH" "arch-stage/$DEB_NAME"
+          cp LICENSE arch-stage/LICENSE
+
+          cat > arch-stage/PKGBUILD <<EOF
+          pkgname=lexilo
+          pkgver=${VERSION}
+          pkgrel=1
+          pkgdesc="A modern offline MDict (.mdx/.mdd) dictionary reader"
+          arch=('x86_64')
+          url="https://github.com/lithaway/lexilo"
+          license=('LicenseRef-MITNC-1.0')
+          depends=('gtk3' 'webkit2gtk-4.1' 'libsoup3' 'gcc-libs' 'glibc' 'hicolor-icon-theme')
+          conflicts=('lexilo-bin')
+          options=('!strip' '!debug')
+          source=("local://${DEB_NAME}" "local://LICENSE")
+          sha256sums=('SKIP' 'SKIP')
+
+          package() {
+            bsdtar -xf "\${srcdir}/data.tar."* -C "\${pkgdir}"
+            install -Dm644 "\${srcdir}/LICENSE" "\${pkgdir}/usr/share/licenses/\${pkgname}/LICENSE"
+          }
+          EOF
+
+          docker run --rm \
+            -v "$PWD/arch-stage:/stage:ro" \
+            -v "$PWD/arch-dist:/out" \
+            archlinux:base-devel \
+            bash -euo pipefail -c '
+              useradd -m builder
+              mkdir -p /tmp/pkg
+              cp /stage/* /tmp/pkg/
+              chown -R builder:builder /tmp/pkg
+              su - builder -c "cd /tmp/pkg && PKGEXT=.pkg.tar.zst makepkg -f --nodeps --skipchecksums"
+              cp /tmp/pkg/lexilo-*-x86_64.pkg.tar.zst /out/
+            '
+
+      - name: Upload Arch Linux package to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION=$(jq -r .version src-tauri/tauri.conf.json)
+          gh release upload "v${VERSION}" arch-dist/*.pkg.tar.zst --clobber
