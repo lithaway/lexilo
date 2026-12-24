@@ -1,0 +1,123 @@
+/* ============================================================
+   Liquid Glass design tokens
+   ============================================================ */
+:root {
+  /* base canvas: a light, mostly-transparent tint over the OS frosted-glass
+     background (system blur provides the frosted look; we don't paint our own). */
+  --lg-base: linear-gradient(
+    165deg,
+    rgba(238, 241, 250, 0.22) 0%,
+    rgba(230, 234, 245, 0.14) 55%,
+    rgba(236, 234, 244, 0.18) 100%
+  );
+
+  /* glass materials */
+  --lg-glass-thick: rgba(255, 255, 255, 0.52);
+  --lg-glass-regular: rgba(255, 255, 255, 0.40);
+  --lg-glass-thin: rgba(255, 255, 255, 0.32);
+  --lg-blur: 26px;
+  --lg-saturate: 170%;
+  --lg-edge: rgba(255, 255, 255, 0.72);
+  --lg-hairline: rgba(255, 255, 255, 0.45);
+  --lg-kiss: rgba(255, 255, 255, 0.22);
+  --lg-inset-fill: rgba(28, 30, 46, 0.06);
+  --lg-card-solid: rgba(255, 255, 255, 0.92);
+  --lg-hover: rgba(28, 30, 46, 0.055);
+  --lg-popover-fill: rgba(251, 251, 254, 0.97);
+  --lg-suggest-fill: rgba(253, 253, 255, 0.78);
+
+  /* elevation */
+  --lg-shadow-1:
+    inset 0 1px 0 var(--lg-edge),
+    inset 0 0 0 1px var(--lg-hairline),
+    inset 0 0 10px var(--lg-kiss),
+    0 14px 44px -14px rgba(30, 34, 72, 0.22),
+    0 2px 10px -2px rgba(30, 34, 72, 0.08);
+  --lg-shadow-2:
+    inset 0 1px 0 var(--lg-edge),
+    inset 0 0 0 1px var(--lg-hairline),
+    inset 0 0 10px var(--lg-kiss),
+    0 8px 26px -10px rgba(30, 34, 72, 0.2),
+    0 1px 5px -1px rgba(30, 34, 72, 0.07);
+  --lg-pop-shadow:
+    inset 0 1px 0 var(--lg-edge),
+    inset 0 0 0 1px var(--lg-hairline),
+    0 22px 60px -18px rgba(24, 27, 58, 0.35);
+
+  /* type + accents */
+  --lg-text: #171921;
+  --lg-text-2: rgba(23, 25, 33, 0.6);
+  --lg-text-3: rgba(23, 25, 33, 0.46);
+  --lg-accent: #5667f2;
+  --lg-accent-2: #7c9bff;
+  /* filled surfaces (buttons, switches, brand): keep them saturated in both
+     themes so a primary action never reads as a disabled chip. */
+  --lg-accent-fill: #5667f2;
+  --lg-accent-fill-2: #7c9bff;
+  --lg-accent-soft: rgba(86, 103, 242, 0.13);
+  --lg-on-accent: #ffffff;
+  --lg-danger: #f43f5e;
+  --lg-ok: #10b981;
+
+  /* radii (concentric-ish scale) */
+  --lg-r-xs: 9px;
+  --lg-r-sm: 12px;
+  --lg-r-md: 16px;
+  --lg-r-lg: 22px;
+  --lg-r-xl: 26px;
+  --lg-r-full: 999px;
+
+  /* motion */
+  --lg-ease: cubic-bezier(0.4, 0, 0.2, 1);
+  --lg-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.dark {
+  --lg-base: linear-gradient(
+    165deg,
+    rgba(13, 14, 20, 0.4) 0%,
+    rgba(16, 17, 25, 0.6) 55%,
+    rgba(17, 15, 24, 0.4) 100%
+  );
+
+  --lg-glass-thick: rgba(23, 25, 33, 0.68);
+  --lg-glass-regular: rgba(23, 25, 33, 0.58);
+  --lg-glass-thin: rgba(23, 25, 33, 0.48);
+  --lg-edge: rgba(255, 255, 255, 0.1);
+  --lg-hairline: rgba(255, 255, 255, 0.08);
+  --lg-kiss: rgba(255, 255, 255, 0.045);
+  --lg-inset-fill: rgba(0, 0, 0, 0.24);
+  --lg-card-solid: rgba(56, 59, 72, 0.95);
+  --lg-hover: rgba(255, 255, 255, 0.06);
+  --lg-popover-fill: rgba(34, 36, 47, 0.97);
+  --lg-suggest-fill: rgba(28, 30, 41, 0.86);
+
+  --lg-shadow-1:
+    inset 0 1px 0 var(--lg-edge),
+    inset 0 0 0 1px var(--lg-hairline),
+    inset 0 0 10px var(--lg-kiss),
+    0 16px 48px -16px rgba(0, 0, 0, 0.65),
+    0 2px 10px -2px rgba(0, 0, 0, 0.35);
+  --lg-shadow-2:
+    inset 0 1px 0 var(--lg-edge),
+    inset 0 0 0 1px var(--lg-hairline),
+    inset 0 0 10px var(--lg-kiss),
+    0 10px 28px -12px rgba(0, 0, 0, 0.6),
+    0 1px 5px -1px rgba(0, 0, 0, 0.3);
+  --lg-pop-shadow:
+    inset 0 1px 0 var(--lg-edge),
+    inset 0 0 0 1px var(--lg-hairline),
+    0 24px 64px -18px rgba(0, 0, 0, 0.75);
+
+  --lg-text: #eaecf4;
+  --lg-text-2: rgba(234, 236, 244, 0.62);
+  --lg-text-3: rgba(234, 236, 244, 0.44);
+  --lg-accent: #8ba0ff;
+  --lg-accent-2: #b3c2ff;
+  --lg-accent-soft: rgba(139, 160, 255, 0.16);
+  --lg-accent-fill: #5b78ff;
+  --lg-accent-fill-2: #7d95ff;
+  --lg-on-accent: #ffffff;
+  --lg-danger: #ff6b81;
+  --lg-ok: #34d399;
+}

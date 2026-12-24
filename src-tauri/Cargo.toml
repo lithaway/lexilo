@@ -1,0 +1,47 @@
+[package]
+name = "lexilo"
+version = "0.4.8"
+description = "A modern desktop MDict (.mdx/.mdd) dictionary reader"
+authors = ["lithaway"]
+license-file = "../LICENSE"
+repository = "https://github.com/lithaway/lexilo"
+edition = "2024"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+# The `_lib` suffix may seem redundant but it is necessary
+# to make the lib name unique and wouldn't conflict with the bin name.
+# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
+name = "lexilo_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# The `tray-icon` feature (libappindicator on Linux) never forwards click
+# events there, so Linux uses a direct StatusNotifierItem implementation via
+# `ksni` instead and the feature is scoped to the other desktop targets.
+tauri = { version = "2", features = [] }
+tauri-plugin-single-instance = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2.9"
+tauri-plugin-global-shortcut = "2.4"
+tauri-plugin-clipboard-manager = "2.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+mdx = { path = "../crates/mdx" }
+url = "2.5.9"
+base64 = "0.23"
+tiny_http = "0.12"
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+window-vibrancy = "0.8"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+

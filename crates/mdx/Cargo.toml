@@ -1,0 +1,22 @@
+[package]
+name = "mdx"
+version = "0.6.0"
+edition = "2024"
+description = "Lightweight, thread-safe read-only MDict (.mdx / .mdd) v1.2 & v2.0 reader"
+authors = ["lithaway"]
+license-file = "LICENSE"
+repository = "https://github.com/lithaway/lexilo"
+
+[dependencies]
+adler = "1.0"
+encoding_rs = "0.8"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+lol_html = "3.0"
+lru = "0.18"
+mime_guess = "2.0"
+percent-encoding = "2.3"
+quick-xml = "0.42"
+regex = "1.13"
+ripemd128 = "0.1"
+rust-lzo = "0.6"
+url = "2.5"

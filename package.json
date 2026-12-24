@@ -1,0 +1,33 @@
+{
+  "name": "lexilo",
+  "version": "0.4.8",
+  "description": "A modern desktop MDict (.mdx/.mdd) dictionary reader",
+  "type": "module",
+  "scripts": {
+    "start": "vite",
+    "dev": "vite",
+    "build": "vite build",
+    "serve": "vite preview",
+    "tauri": "tauri"
+  },
+  "license": "SEE LICENSE IN LICENSE",
+  "dependencies": {
+    "@tauri-apps/api": "2.13.0",
+    "@tauri-apps/plugin-clipboard-manager": "2.5.0",
+    "@tauri-apps/plugin-dialog": "2.9.0",
+    "@tauri-apps/plugin-global-shortcut": "2.4.1",
+    "@tauri-apps/plugin-opener": "^2.7.3",
+    "solid-js": "^1.9.15"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.1",
+    "typescript": "~7.0.2",
+    "vite": "^8.4.3",
+    "vite-plugin-solid": "^2.11.17"
+  },
+  "homepage": "https://github.com/lithaway/lexilo#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lithaway/lexilo.git"
+  }
+}
