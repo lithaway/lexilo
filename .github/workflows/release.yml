@@ -10,25 +10,14 @@ permissions:
 
 jobs:
   release:
-    name: Build (${{ matrix.platform }})
-    runs-on: ${{ matrix.platform }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: ubuntu-22.04
-            args: --bundles deb,appimage
-          - platform: macos-latest
-            args: --bundles dmg
-          - platform: windows-latest
-            args: --bundles nsis,msi
+    name: Build (Linux)
+    runs-on: ubuntu-22.04
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Install Linux system dependencies
-        if: startsWith(matrix.platform, 'ubuntu-')
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -69,7 +58,7 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: "Lexilo v__VERSION__"
-          releaseBody: "See the assets below to download Lexilo for your platform."
+          releaseBody: "See the assets below to download Lexilo for Linux (.deb / .AppImage)."
           releaseDraft: true
           prerelease: false
-          args: ${{ matrix.args }}
+          args: --bundles deb,appimage

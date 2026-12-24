@@ -59,11 +59,9 @@
 
 ### 预编译安装包
 
-前往 [Releases](https://github.com/lithaway/lexilo/releases) 下载对应平台的安装包：
+当前仅维护 **Linux** 预编译包（`.deb` / `.AppImage`），可前往 [Releases](https://github.com/lithaway/lexilo/releases) 下载。
 
-- **Linux**：`.deb` / `.AppImage`
-- **macOS**：`.dmg`
-- **Windows**：`.exe`（NSIS）/ `.msi`
+> 因缺少测试设备，暂不维护 macOS 与 Windows 的预编译发布包；如需在对应平台使用可自行从源码构建。
 
 ### Arch Linux（AUR）
 
@@ -77,15 +75,15 @@ paru -S lexilo-bin
 
 | 快捷键 | 功能 |
 | --- | --- |
-| `Ctrl/Cmd + Shift + Space` | 全局呼出并查剪贴板（可在设置中自定义或取消绑定） |
+| `Ctrl + Shift + Space` | 全局呼出并查剪贴板（可在设置中自定义或取消绑定） |
 | `Enter` | 查词 / 确认当前高亮候选词 |
 | `↑` / `↓` / `Alt + J/K` | 切换候选词（候选框展开时） |
 | `Esc` | 逐级返回：关闭候选框 → 清空搜索 → 隐藏到托盘 |
-| `Ctrl/Cmd + F` / `Ctrl/Cmd + L` | 聚焦并全选搜索框 |
-| `Ctrl/Cmd + B` | 展开 / 收起左侧词典边栏 |
+| `Ctrl + F` / `Ctrl + L` | 聚焦并全选搜索框 |
+| `Ctrl + B` | 展开 / 收起左侧词典边栏 |
 | `Alt + ↑/↓` / `Alt + K/J`（或鼠标侧键） | 查词历史后退 / 前进（候选框收起时） |
-| `Alt + ←/→` / `Alt + H/L` / `Ctrl/Cmd + 1..9` / `Ctrl + Tab` | 切换命中词典标签页 |
-| `Ctrl/Cmd + Q` | 完全退出应用 |
+| `Alt + ←/→` / `Alt + H/L` / `Ctrl + 1..9` / `Ctrl + Tab` | 切换命中词典标签页 |
+| `Ctrl + Q` | 完全退出应用 |
 
 ### Wayland 全局热键
 
@@ -125,7 +123,7 @@ pnpm build
 pnpm tauri build
 ```
 
-CI 检查与跨平台发布流水线位于 [`.github/workflows/`](.github/workflows/)。
+CI 检查与 Linux 发布流水线位于 [`.github/workflows/`](.github/workflows/)。
 
 ### 真实词典回归测试
 
@@ -138,7 +136,7 @@ MDX_TEST_DICT_DIR=/path/to/dicts cargo test -p mdx --test real_dicts -- --ignore
 ## 项目结构
 
 ```text
-├── .github/workflows/   # GitHub Actions CI 与跨平台发布流水线
+├── .github/workflows/   # GitHub Actions CI 与 Linux 发布流水线
 ├── crates/mdx/          # 纯 Rust 线程安全 MDict (.mdx / .mdd) 解析与 HTML 重写库
 ├── docs/screenshots/    # README 双语展示截图
 ├── src-tauri/           # Tauri 后端：并发 DictManager、本地资源 HTTP 服务、配置、托盘与国际化

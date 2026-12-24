@@ -59,11 +59,9 @@
 
 ### Prebuilt Binaries
 
-Download the installer for your platform from [Releases](https://github.com/lithaway/lexilo/releases):
+Lexilo currently maintains prebuilt packages for **Linux** (`.deb` / `.AppImage`), available from [Releases](https://github.com/lithaway/lexilo/releases).
 
-- **Linux**: `.deb` / `.AppImage`
-- **macOS**: `.dmg`
-- **Windows**: `.exe` (NSIS) / `.msi`
+> macOS and Windows are not currently maintained as prebuilt targets due to lack of test devices, though the codebase remains Tauri-based if you wish to build from source.
 
 ### Arch Linux (AUR)
 
@@ -77,15 +75,15 @@ paru -S lexilo-bin
 
 | Shortcut | Action |
 | --- | --- |
-| `Ctrl/Cmd + Shift + Space` | Global summon & look up clipboard (customizable or unbindable in Settings) |
+| `Ctrl + Shift + Space` | Global summon & look up clipboard (customizable or unbindable in Settings) |
 | `Enter` | Look up word / confirm highlighted suggestion |
 | `↑` / `↓` / `Alt + J/K` | Move through suggestions (when popover is open) |
 | `Esc` | Step back: close suggestions → clear search → hide to tray |
-| `Ctrl/Cmd + F` / `Ctrl/Cmd + L` | Focus and select the search bar |
-| `Ctrl/Cmd + B` | Toggle the dictionary sidebar |
+| `Ctrl + F` / `Ctrl + L` | Focus and select the search bar |
+| `Ctrl + B` | Toggle the dictionary sidebar |
 | `Alt + ↑/↓` / `Alt + K/J` (or mouse side buttons) | History back / forward (when suggestions are closed) |
-| `Alt + ←/→` / `Alt + H/L` / `Ctrl/Cmd + 1..9` / `Ctrl + Tab` | Switch matched dictionary tabs |
-| `Ctrl/Cmd + Q` | Quit the application |
+| `Alt + ←/→` / `Alt + H/L` / `Ctrl + 1..9` / `Ctrl + Tab` | Switch matched dictionary tabs |
+| `Ctrl + Q` | Quit the application |
 
 ### Wayland Global Hotkey
 
@@ -125,7 +123,7 @@ pnpm build
 pnpm tauri build
 ```
 
-CI checks and cross-platform release workflows live in [`.github/workflows/`](.github/workflows/).
+CI checks and the Linux release workflow live in [`.github/workflows/`](.github/workflows/).
 
 ### Real-Dictionary Regression Tests
 
@@ -138,7 +136,7 @@ MDX_TEST_DICT_DIR=/path/to/dicts cargo test -p mdx --test real_dicts -- --ignore
 ## Project Structure
 
 ```text
-├── .github/workflows/   # GitHub Actions CI and cross-platform release workflows
+├── .github/workflows/   # GitHub Actions CI and Linux release workflow
 ├── crates/mdx/          # Pure-Rust thread-safe MDict (.mdx / .mdd) parser & HTML rewriter
 ├── docs/screenshots/    # Localized README screenshots
 ├── src-tauri/           # Tauri backend: DictManager, loopback HTTP server, config, tray & i18n
