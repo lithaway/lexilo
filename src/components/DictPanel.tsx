@@ -48,6 +48,7 @@ export function DictPanel(props: {
   activeGroupId: () => string | null;
   matchedIds: () => Set<string>;
   activeId: () => string;
+  revealActiveSeq: () => number;
   loading: () => boolean;
   onSelect: (id: string) => void;
   onToggle: (id: string) => void;
@@ -270,9 +271,8 @@ export function DictPanel(props: {
   });
 
   createEffect(() => {
-    props.activeId();
-    props.matchedIds();
-    requestAnimationFrame(() => {
+    if (props.revealActiveSeq() === 0) return;
+    const raf = requestAnimationFrame(() => {
       if (!dictListRef || dictListRef.clientHeight === 0) return;
       const active = dictListRef.querySelector<HTMLElement>(".lg-dict-row.is-active");
       if (!active) return;
@@ -287,6 +287,7 @@ export function DictPanel(props: {
         dictListRef.scrollTop = bottom - dictListRef.clientHeight;
       }
     });
+    onCleanup(() => cancelAnimationFrame(raf));
   });
 
   return (

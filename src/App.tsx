@@ -94,6 +94,7 @@ function App() {
   const [pendingAnchor, setPendingAnchor] = createSignal<{ id: string; seq: number } | null>(null);
   const [searched, setSearched] = createSignal(false);
   const [suggestOpen, setSuggestOpen] = createSignal(false);
+  const [revealActiveSeq, setRevealActiveSeq] = createSignal(0);
 
   let searchInput: HTMLInputElement | undefined;
   let resultFrame: HTMLIFrameElement | undefined;
@@ -133,7 +134,7 @@ function App() {
       return;
     }
     if (searched() && word().trim()) {
-      void doSearch(word(), { pushHistory: false });
+      void doSearch(word(), { pushHistory: false, preserveSidebarScroll: true });
     }
   }
 
@@ -143,7 +144,7 @@ function App() {
     setLoading,
     onDictsAdded: () => {
       if (searched() && word().trim()) {
-        void doSearch(word(), { pushHistory: false });
+        void doSearch(word(), { pushHistory: false, preserveSidebarScroll: true });
       } else {
         focusSearch();
       }
@@ -230,7 +231,12 @@ function App() {
 
   async function doSearch(
     term: string,
-    opts?: { pushHistory?: boolean; anchor?: string; preferredViewId?: string }
+    opts?: {
+      pushHistory?: boolean;
+      anchor?: string;
+      preferredViewId?: string;
+      preserveSidebarScroll?: boolean;
+    }
   ) {
     const cleaned = term.trim();
     if (!cleaned) return;
@@ -275,6 +281,9 @@ function App() {
         if (ordered.length > 0) {
           dictStore.setViewId(nextView);
           historyStore.recordHistoryView(nextView, true, cleaned);
+          if (!opts?.preserveSidebarScroll) {
+            setRevealActiveSeq((n) => n + 1);
+          }
         }
       });
     } catch (e) {
@@ -303,6 +312,7 @@ function App() {
   function selectTab(id: string) {
     setPendingAnchor(null);
     dictStore.setViewId(id);
+    setRevealActiveSeq((n) => n + 1);
     historyStore.recordHistoryView(id, searched());
   }
 
@@ -810,6 +820,7 @@ function App() {
               activeGroupId={dictStore.activeGroupId}
               matchedIds={matchedIds}
               activeId={dictStore.viewId}
+              revealActiveSeq={revealActiveSeq}
               loading={loading}
               onSelect={selectTab}
               onToggle={dictStore.toggleDict}
