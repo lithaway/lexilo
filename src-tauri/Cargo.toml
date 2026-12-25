@@ -1,6 +1,6 @@
 [package]
 name = "lexilo"
-version = "0.4.8"
+version = "0.4.9"
 description = "A modern desktop MDict (.mdx/.mdd) dictionary reader"
 authors = ["lithaway"]
 license-file = "../LICENSE"
