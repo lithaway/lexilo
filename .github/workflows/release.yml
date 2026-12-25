@@ -67,7 +67,7 @@ jobs:
         run: |
           set -euo pipefail
           VERSION=$(jq -r .version src-tauri/tauri.conf.json)
-          DEB_PATH=$(find target src-tauri/target -path '*/release/bundle/deb/lexilo_*_amd64.deb' 2>/dev/null | head -n 1)
+          DEB_PATH=$(find . -maxdepth 5 -path '*/release/bundle/deb/lexilo_*_amd64.deb' 2>/dev/null | head -n 1 || true)
           if [ -z "$DEB_PATH" ]; then
             echo "Could not find built .deb package" >&2
             exit 1
