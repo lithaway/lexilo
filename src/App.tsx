@@ -21,6 +21,7 @@ import {
   scanMdx,
   shieldClose,
   suggest,
+  takePendingSummon,
   type DictEntryResult,
 } from "./dictApi";
 import { isSafeExternalUrl, matchAppShortcut, MOD_KEY } from "./shortcuts";
@@ -639,7 +640,11 @@ function App() {
       }
 
       await dictStore.loadInitialConfig();
-      if (dictStore.hasDict() && dictStore.enabledOrderedIds().length > 0) {
+      const pendingTerm = await takePendingSummon().catch(() => null);
+      if (disposed) return;
+      if (pendingTerm) {
+        onSummon(pendingTerm);
+      } else if (dictStore.hasDict() && dictStore.enabledOrderedIds().length > 0) {
         requestAnimationFrame(() => focusSearch());
       }
     })();

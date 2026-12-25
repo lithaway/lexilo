@@ -134,3 +134,7 @@ export function closeWindow(): Promise<void> {
   if (Date.now() < shieldUntil) return Promise.resolve();
   return invoke("close_window");
 }
+
+export function takePendingSummon(): Promise<string | null> {
+  return invoke("take_pending_summon");
+}

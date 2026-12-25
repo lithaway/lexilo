@@ -24,20 +24,24 @@ fn is_gbk_pair(c1: u8, c2: u8) -> bool {
 ///   all platforms (fixing the little-endian inversion bug in legacy readers).
 /// - For GBK / Big5 multi-byte encodings, valid 2-byte characters advance by 2
 ///   bytes so trailing bytes are never duplicated or case-folded.
-pub fn make_sort_key(
+pub fn make_sort_key_into(
     raw: &[u8],
     fold_case: bool,
     strip_key: bool,
     is_utf16: bool,
     encoding_label: &str,
-) -> Result<Vec<u8>> {
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    out.clear();
+    if out.capacity() < raw.len() {
+        out.reserve(raw.len() - out.capacity());
+    }
     if is_utf16 {
         if raw.len() % 2 != 0 {
             return Err(MdxError::InvalidFormat(
                 "UTF-16 key byte length must be even".into(),
             ));
         }
-        let mut out = Vec::with_capacity(raw.len());
         for chunk in raw.as_chunks::<2>().0 {
             let mut wc = u16::from_le_bytes([chunk[0], chunk[1]]);
             if wc <= 0x00ff {
@@ -59,14 +63,14 @@ pub fn make_sort_key(
                 out.extend_from_slice(&wc.to_be_bytes());
             }
         }
-        return Ok(out);
+        return Ok(());
     }
 
-    let enc_lower = encoding_label.to_ascii_lowercase();
-    let is_gbk = matches!(enc_lower.as_str(), "gbk" | "gb2312" | "gb18030");
-    let is_big5 = enc_lower == "big5";
+    let is_gbk = encoding_label.eq_ignore_ascii_case("gbk")
+        || encoding_label.eq_ignore_ascii_case("gb2312")
+        || encoding_label.eq_ignore_ascii_case("gb18030");
+    let is_big5 = encoding_label.eq_ignore_ascii_case("big5");
 
-    let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
     while i < raw.len() {
         let mut ch = raw[i];
@@ -94,6 +98,18 @@ pub fn make_sort_key(
         }
         i += 1;
     }
+    Ok(())
+}
+
+pub fn make_sort_key(
+    raw: &[u8],
+    fold_case: bool,
+    strip_key: bool,
+    is_utf16: bool,
+    encoding_label: &str,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(raw.len());
+    make_sort_key_into(raw, fold_case, strip_key, is_utf16, encoding_label, &mut out)?;
     Ok(out)
 }
 

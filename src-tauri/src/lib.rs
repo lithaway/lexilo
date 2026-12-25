@@ -4,9 +4,10 @@ mod http_server;
 mod i18n;
 mod query;
 
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
-use tauri::{Emitter, Manager, WindowEvent};
+use tauri::{Emitter, Manager, WebviewWindow, WindowEvent};
 
 #[cfg(not(target_os = "linux"))]
 use tauri::menu::{Menu, MenuItem};
@@ -194,6 +195,147 @@ fn rgba_to_argb32(rgba: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+const DEFAULT_IDLE_UNLOAD_SECS: u64 = 120;
+
+fn parse_idle_unload_timeout() -> Duration {
+    let secs = std::env::var("LEXILO_IDLE_UNLOAD_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_IDLE_UNLOAD_SECS);
+    Duration::from_secs(secs)
+}
+
+struct IdleState {
+    deadline: Option<Instant>,
+    generation: u64,
+    shutdown: bool,
+}
+
+/// Manages idle WebView destruction & recreation while keeping dictionaries and
+/// the system tray alive in the main process.
+struct WindowLifecycleState {
+    idle_timeout: Duration,
+    idle: Arc<(Mutex<IdleState>, Condvar)>,
+    last_logical_size: Mutex<Option<(f64, f64)>>,
+    pending_summon: Mutex<Option<String>>,
+    recreate_lock: Mutex<()>,
+}
+
+impl WindowLifecycleState {
+    fn new(idle_timeout: Duration) -> Self {
+        Self {
+            idle_timeout,
+            idle: Arc::new((
+                Mutex::new(IdleState {
+                    deadline: None,
+                    generation: 0,
+                    shutdown: false,
+                }),
+                Condvar::new(),
+            )),
+            last_logical_size: Mutex::new(None),
+            pending_summon: Mutex::new(None),
+            recreate_lock: Mutex::new(()),
+        }
+    }
+
+    fn spawn_watchdog(&self, app: tauri::AppHandle) {
+        if self.idle_timeout.is_zero() {
+            return;
+        }
+        let idle = Arc::clone(&self.idle);
+        let _ = std::thread::Builder::new()
+            .name("lexilo-idle-watchdog".into())
+            .spawn(move || {
+                loop {
+                    let fired_gen = {
+                        let mut guard = match idle.0.lock() {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                        loop {
+                            if guard.shutdown {
+                                return;
+                            }
+                            let Some(deadline) = guard.deadline else {
+                                guard = match idle.1.wait(guard) {
+                                    Ok(g) => g,
+                                    Err(_) => return,
+                                };
+                                continue;
+                            };
+                            let now = Instant::now();
+                            if now >= deadline {
+                                let fired = guard.generation;
+                                guard.deadline = None;
+                                break fired;
+                            }
+                            guard = match idle.1.wait_timeout(guard, deadline - now) {
+                                Ok((g, _)) => g,
+                                Err(_) => return,
+                            };
+                        }
+                    };
+                    let app_inner = app.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        destroy_main_window_if_idle(&app_inner, fired_gen);
+                    });
+                }
+            });
+    }
+
+    fn arm_idle_destroy(&self) {
+        if self.idle_timeout.is_zero() {
+            return;
+        }
+        if let Ok(mut guard) = self.idle.0.lock() {
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.deadline = Some(Instant::now() + self.idle_timeout);
+            self.idle.1.notify_one();
+        }
+    }
+
+    fn cancel_idle_destroy(&self) {
+        if let Ok(mut guard) = self.idle.0.lock() {
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.deadline = None;
+            self.idle.1.notify_one();
+        }
+    }
+
+    fn shutdown_watchdog(&self) {
+        if let Ok(mut guard) = self.idle.0.lock() {
+            guard.shutdown = true;
+            guard.deadline = None;
+            self.idle.1.notify_all();
+        }
+    }
+
+    fn current_generation(&self) -> u64 {
+        self.idle.0.lock().map(|g| g.generation).unwrap_or(0)
+    }
+
+    fn set_pending_summon(&self, word: Option<String>) {
+        if let Ok(mut guard) = self.pending_summon.lock() {
+            *guard = word;
+        }
+    }
+
+    fn take_pending_summon(&self) -> Option<String> {
+        self.pending_summon.lock().ok().and_then(|mut g| g.take())
+    }
+
+    fn save_size(&self, w: f64, h: f64) {
+        if let Ok(mut guard) = self.last_logical_size.lock() {
+            *guard = Some((w, h));
+        }
+    }
+
+    fn saved_size(&self) -> Option<(f64, f64)> {
+        self.last_logical_size.lock().ok().and_then(|g| *g)
+    }
+}
+
 fn trim_dict_caches(app: &tauri::AppHandle) {
     if let Some(state) = app.try_state::<DictState>() {
         let mgr = Arc::clone(&state.0);
@@ -201,11 +343,111 @@ fn trim_dict_caches(app: &tauri::AppHandle) {
     }
 }
 
-fn show_window(app: &tauri::AppHandle) {
+fn configure_main_window(app: &tauri::AppHandle, window: &WebviewWindow) {
+    // System-level frosted-glass background: the OS blurs whatever is behind the
+    // transparent window (other windows / desktop). Fall back gracefully.
+    #[cfg(target_os = "windows")]
+    if let Err(e) = apply_acrylic(window, Some((0, 0, 0, 10))) {
+        eprintln!("[vibrancy] acrylic unavailable: {e}");
+    }
+    #[cfg(target_os = "macos")]
+    if let Err(e) = apply_vibrancy(
+        window,
+        NSVisualEffectMaterial::HudWindow,
+        Some(NSVisualEffectState::Active),
+        Some(16.0),
+    ) {
+        eprintln!("[vibrancy] vibrancy unavailable: {e}");
+    }
+
+    let app_handle = app.clone();
+    window.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            hide_main_window(&app_handle);
+        }
+    });
+}
+
+fn hide_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
+        let _ = window.hide();
+    }
+    trim_dict_caches(app);
+    if let Some(lifecycle) = app.try_state::<WindowLifecycleState>() {
+        lifecycle.arm_idle_destroy();
+    }
+}
+
+fn destroy_main_window_if_idle(app: &tauri::AppHandle, fired_gen: u64) {
+    let Some(lifecycle) = app.try_state::<WindowLifecycleState>() else {
+        return;
+    };
+    let Ok(_guard) = lifecycle.recreate_lock.try_lock() else {
+        return;
+    };
+    if lifecycle.current_generation() != fired_gen {
+        return;
+    }
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    if window.is_visible().unwrap_or(true) {
+        return;
+    }
+    if let (Ok(size), Ok(scale)) = (window.inner_size(), window.scale_factor())
+        && scale > 0.0
+    {
+        lifecycle.save_size(size.width as f64 / scale, size.height as f64 / scale);
+    }
+    let _ = window.destroy();
+    tauri::async_runtime::spawn_blocking(|| {
+        std::thread::sleep(Duration::from_millis(500));
+        dict::mdict::trim_os_allocator();
+    });
+}
+
+fn ensure_main_window(app: &tauri::AppHandle) -> Result<(WebviewWindow, bool), String> {
+    let lifecycle = app
+        .try_state::<WindowLifecycleState>()
+        .ok_or_else(|| "window lifecycle state unavailable".to_string())?;
+    lifecycle.cancel_idle_destroy();
+    let _guard = lifecycle
+        .recreate_lock
+        .lock()
+        .map_err(|_| "window lifecycle lock poisoned".to_string())?;
+    if let Some(window) = app.get_webview_window("main") {
+        return Ok((window, false));
+    }
+    let cfg = app
+        .config()
+        .app
+        .windows
+        .first()
+        .ok_or_else(|| "missing main window config".to_string())?
+        .clone();
+    let mut builder = tauri::WebviewWindowBuilder::from_config(app, &cfg)
+        .map_err(|e| format!("failed to build window config: {e}"))?;
+    if let Some((w, h)) = lifecycle.saved_size() {
+        builder = builder.inner_size(w, h);
+    }
+    let window = builder
+        .build()
+        .map_err(|e| format!("failed to recreate main window: {e}"))?;
+    configure_main_window(app, &window);
+    Ok((window, true))
+}
+
+fn present_window(window: &WebviewWindow) {
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+}
+
+fn show_window(app: &tauri::AppHandle) {
+    match ensure_main_window(app) {
+        Ok((window, _)) => present_window(&window),
+        Err(e) => eprintln!("[window] {e}"),
     }
 }
 
@@ -280,8 +522,36 @@ fn read_clipboard_word(app: &tauri::AppHandle) -> Option<String> {
 }
 
 fn handle_global_shortcut(app: &tauri::AppHandle, word: Option<String>) {
-    show_window(app);
-    let _ = app.emit(SUMMON_EVENT, word);
+    let lifecycle = app.try_state::<WindowLifecycleState>();
+    let already_exists = app.get_webview_window("main").is_some();
+    if !already_exists
+        && let Some(lc) = lifecycle.as_ref()
+    {
+        lc.set_pending_summon(word.clone());
+    }
+    match ensure_main_window(app) {
+        Ok((window, created)) => {
+            present_window(&window);
+            if created {
+                if already_exists
+                    && let Some(lc) = lifecycle.as_ref()
+                {
+                    lc.set_pending_summon(word);
+                }
+            } else {
+                if let Some(lc) = lifecycle.as_ref() {
+                    lc.set_pending_summon(None);
+                }
+                let _ = app.emit(SUMMON_EVENT, word);
+            }
+        }
+        Err(e) => eprintln!("[window] {e}"),
+    }
+}
+
+#[tauri::command]
+fn take_pending_summon(state: tauri::State<'_, WindowLifecycleState>) -> Option<String> {
+    state.take_pending_summon()
 }
 
 fn bind_shortcut_handler(app: &tauri::AppHandle, shortcut: &str) -> Result<(), String> {
@@ -359,16 +629,15 @@ fn reset_global_shortcut(
 /// `--toggle` binding on Wayland), showing the window also reads the clipboard
 /// and focuses the search bar to match the global hotkey experience.
 fn toggle_main_window_inner(app: &tauri::AppHandle, summon: bool) {
-    if let Some(window) = app.get_webview_window("main") {
-        if window.is_visible().unwrap_or(false) {
-            let _ = window.hide();
-            trim_dict_caches(app);
-        } else if summon {
-            let word = read_clipboard_word(app);
-            handle_global_shortcut(app, word);
-        } else {
-            show_window(app);
-        }
+    if let Some(window) = app.get_webview_window("main")
+        && window.is_visible().unwrap_or(false)
+    {
+        hide_main_window(app);
+    } else if summon {
+        let word = read_clipboard_word(app);
+        handle_global_shortcut(app, word);
+    } else {
+        show_window(app);
     }
 }
 
@@ -408,15 +677,12 @@ fn quit(app: tauri::AppHandle) {
 /// destroying it so it can always be summoned back from the tray.
 #[tauri::command]
 fn close_window(app: tauri::AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.hide();
-        trim_dict_caches(&app);
-    }
+    hide_main_window(&app);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         // Must be the first plugin: a second launch forwards its args to the
         // primary instance and exits. Plain launches summon the window; a
         // launch with --toggle comes from compositor-level hotkey bindings
@@ -448,28 +714,9 @@ pub fn run() {
                 eprintln!("[hotkey] {e}");
             }
 
-            // System-level frosted-glass background: the OS blurs whatever is
-            // behind the transparent window (other windows / desktop). This makes
-            // the tinted liquid-glass look read as real "毛玻璃" instead of the
-            // desktop showing through unblurred. Fall back gracefully.
-            if let Some(_window) = app.get_webview_window("main") {
-                #[cfg(target_os = "windows")]
-                // Neutral acrylic: the OS blur is a faint frosted hint only. The
-                // theme tinting is done by the frontend's --lg-base overlay, so the
-                // desktop never bleeds through as a muddy colour wash.
-                if let Err(e) = apply_acrylic(&_window, Some((0, 0, 0, 10))) {
-                    eprintln!("[vibrancy] acrylic unavailable: {e}");
-                }
-                #[cfg(target_os = "macos")]
-                if let Err(e) = apply_vibrancy(
-                    &_window,
-                    NSVisualEffectMaterial::HudWindow,
-                    Some(NSVisualEffectState::Active),
-                    Some(16.0),
-                ) {
-                    eprintln!("[vibrancy] vibrancy unavailable: {e}");
-                }
-            }
+            let lifecycle = WindowLifecycleState::new(parse_idle_unload_timeout());
+            lifecycle.spawn_watchdog(app.handle().clone());
+            app.manage(lifecycle);
 
             // Dictionary assets are served over a real loopback HTTP server because
             // WebView2 (Windows) can't route requests from inside the sandboxed
@@ -484,15 +731,7 @@ pub fn run() {
 
             // Closing the window keeps the app running in the background (tray).
             if let Some(window) = app.get_webview_window("main") {
-                let w = window.clone();
-                let app_handle = app.handle().clone();
-                window.on_window_event(move |event| {
-                    if let WindowEvent::CloseRequested { api, .. } = event {
-                        api.prevent_close();
-                        let _ = w.hide();
-                        trim_dict_caches(&app_handle);
-                    }
-                });
+                configure_main_window(app.handle(), &window);
             }
 
             setup_tray(app, initial_locale)?;
@@ -511,13 +750,27 @@ pub fn run() {
             query::get_asset,
             quit,
             close_window,
+            take_pending_summon,
             set_global_shortcut,
             reset_global_shortcut,
             set_locale,
             is_wayland
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|app_handle, event| match event {
+        // Keep the app alive in the tray when the idle watchdog destroys the WebView.
+        tauri::RunEvent::ExitRequested { code: None, api, .. } => {
+            api.prevent_exit();
+        }
+        tauri::RunEvent::Exit => {
+            if let Some(lifecycle) = app_handle.try_state::<WindowLifecycleState>() {
+                lifecycle.shutdown_watchdog();
+            }
+        }
+        _ => {}
+    });
 }
 
 #[cfg(test)]

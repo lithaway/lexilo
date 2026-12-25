@@ -1,11 +1,192 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread::{self, JoinHandle};
 
-use mdx::{MdxHtmlRewriter, MdxReader};
+use mdx::{BlockCache, MdxHtmlRewriter, MdxReader};
 use serde::Serialize;
 use url::Url;
+
+const SHARED_KEY_CACHE_BYTES: usize = 6 * 1024 * 1024;
+const SHARED_RECORD_CACHE_BYTES: usize = 12 * 1024 * 1024;
+
+/// Hint the OS allocator to release unused heap pages back to the kernel.
+pub fn trim_os_allocator() {
+    #[cfg(target_env = "gnu")]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: `malloc_trim(0)` is a standard thread-safe glibc call that
+        // trims free heap arenas back to the OS.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}
+
+type PoolJob = Box<dyn FnOnce() + Send>;
+
+struct PoolShared {
+    queue: Mutex<(VecDeque<PoolJob>, bool)>,
+    cvar: Condvar,
+}
+
+/// Fixed-size worker pool reused across `open_many`, `query`, and `suggest` so
+/// glibc does not accumulate per-thread arenas from ephemeral OS threads.
+struct WorkerPool {
+    shared: Arc<PoolShared>,
+    workers: usize,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl WorkerPool {
+    fn new(max_workers: usize) -> Self {
+        let workers = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, max_workers.max(1));
+        let shared = Arc::new(PoolShared {
+            queue: Mutex::new((VecDeque::new(), false)),
+            cvar: Condvar::new(),
+        });
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let shared = Arc::clone(&shared);
+            let handle = thread::Builder::new()
+                .name("lexilo-dict-worker".into())
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let mut guard = match shared.queue.lock() {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                            while guard.0.is_empty() && !guard.1 {
+                                guard = match shared.cvar.wait(guard) {
+                                    Ok(g) => g,
+                                    Err(_) => return,
+                                };
+                            }
+                            if let Some(job) = guard.0.pop_front() {
+                                job
+                            } else if guard.1 {
+                                return;
+                            } else {
+                                continue;
+                            }
+                        };
+                        job();
+                    }
+                })
+                .expect("spawn dict worker thread");
+            handles.push(handle);
+        }
+        Self {
+            shared,
+            workers,
+            handles,
+        }
+    }
+
+    fn run_parallel<T, R, F>(&self, items: Vec<T>, f: F) -> Vec<R>
+    where
+        T: Send + 'static,
+        R: Send + 'static,
+        F: Fn(T) -> R + Send + Sync + 'static,
+    {
+        let count = items.len();
+        if count == 0 {
+            return Vec::new();
+        }
+        if count == 1 {
+            let item = items.into_iter().next().unwrap();
+            return vec![f(item)];
+        }
+
+        let input_slots: Arc<Vec<Mutex<Option<T>>>> = Arc::new(
+            items
+                .into_iter()
+                .map(|x| Mutex::new(Some(x)))
+                .collect(),
+        );
+        let output_slots: Arc<Vec<Mutex<Option<R>>>> =
+            Arc::new((0..count).map(|_| Mutex::new(None)).collect());
+        let next_idx = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new((Mutex::new(self.workers.min(count)), Condvar::new()));
+        let f = Arc::new(f);
+        let num_tasks = self.workers.min(count);
+
+        {
+            let mut guard = match self.shared.queue.lock() {
+                Ok(g) => g,
+                Err(_) => return Vec::new(),
+            };
+            for _ in 0..num_tasks {
+                let input_slots = Arc::clone(&input_slots);
+                let output_slots = Arc::clone(&output_slots);
+                let next_idx = Arc::clone(&next_idx);
+                let done = Arc::clone(&done);
+                let f = Arc::clone(&f);
+                guard.0.push_back(Box::new(move || {
+                    struct DoneGuard(Arc<(Mutex<usize>, Condvar)>);
+                    impl Drop for DoneGuard {
+                        fn drop(&mut self) {
+                            if let Ok(mut rem) = self.0.0.lock() {
+                                *rem = rem.saturating_sub(1);
+                                if *rem == 0 {
+                                    self.0.1.notify_all();
+                                }
+                            }
+                        }
+                    }
+                    let _guard = DoneGuard(done);
+                    loop {
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= count {
+                            break;
+                        }
+                        let item = input_slots[i].lock().ok().and_then(|mut s| s.take());
+                        if let Some(item) = item {
+                            let res = f(item);
+                            if let Ok(mut out) = output_slots[i].lock() {
+                                *out = Some(res);
+                            }
+                        }
+                    }
+                }));
+            }
+            self.shared.cvar.notify_all();
+        }
+
+        if let Ok(mut rem) = done.0.lock() {
+            while *rem > 0 {
+                rem = match done.1.wait(rem) {
+                    Ok(g) => g,
+                    Err(_) => break,
+                };
+            }
+        }
+
+        output_slots
+            .iter()
+            .filter_map(|slot| slot.lock().ok().and_then(|mut s| s.take()))
+            .collect()
+    }
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.shared.queue.lock() {
+            guard.1 = true;
+            self.shared.cvar.notify_all();
+        }
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
 
 /// Metadata about an opened dictionary. `id` is the dictionary file path.
 #[derive(Serialize, Clone, Debug)]
@@ -94,15 +275,6 @@ fn normalize_css_href(value: &str) -> String {
     format!("/{}", trimmed.trim_start_matches('/'))
 }
 
-fn is_external_href(href: &str) -> bool {
-    let trimmed = href.trim();
-    if trimmed.starts_with("//") {
-        return true;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("data:")
-}
-
 /// Resolve either a filesystem path or a `file://` URL to a `PathBuf`.
 fn resolve_path(path: &str) -> Result<PathBuf, String> {
     if path.starts_with("file:") {
@@ -129,14 +301,19 @@ pub struct LoadedDict {
     reader: MdxReader,
     /// Base URL entry HTML is rewritten to (served by the local resource server).
     base_url: String,
-    /// Lazily-populated cache for transformed inline `.css` stylesheets.
-    css_cache: RwLock<HashMap<String, Option<String>>>,
+    /// Lazily-populated cache for URL-rewritten `.css` stylesheets served over HTTP.
+    css_cache: RwLock<HashMap<String, Option<Arc<Vec<u8>>>>>,
 }
 
 impl LoadedDict {
-    fn new(path: &str, slot: String, base_url: &str) -> Result<Self, String> {
+    fn new(
+        path: &str,
+        slot: String,
+        base_url: &str,
+        cache: Arc<BlockCache>,
+    ) -> Result<Self, String> {
         let fs_path = resolve_path(path)?;
-        let reader = MdxReader::open(&fs_path).map_err(|e| e.to_string())?;
+        let reader = MdxReader::open_with_cache(&fs_path, cache).map_err(|e| e.to_string())?;
         let name = reader.title().to_string();
         Ok(LoadedDict {
             id: path.to_string(),
@@ -146,6 +323,14 @@ impl LoadedDict {
             base_url: base_url.to_string(),
             css_cache: RwLock::new(HashMap::new()),
         })
+    }
+
+    fn clear_caches(&self) {
+        if let Ok(mut guard) = self.css_cache.write() {
+            guard.clear();
+            guard.shrink_to_fit();
+        }
+        self.reader.clear_caches();
     }
 
     fn info(&self) -> DictInfo {
@@ -167,16 +352,16 @@ impl LoadedDict {
         })
     }
 
-    fn resolve_inline_css(&self, href: &str) -> Option<String> {
-        if is_external_href(href) {
-            return None;
-        }
+    fn resolve_css_response(&self, href: &str) -> Option<ResponseData> {
         let norm_key = normalize_css_href(href);
         let cache_key = norm_key.to_ascii_lowercase();
         if let Ok(guard) = self.css_cache.read()
             && let Some(cached) = guard.get(&cache_key)
         {
-            return cached.clone();
+            return cached.as_ref().map(|bytes| ResponseData {
+                data: bytes.as_ref().clone(),
+                mime: "text/css; charset=utf-8".to_string(),
+            });
         }
         let raw_bytes = self
             .reader
@@ -196,19 +381,20 @@ impl LoadedDict {
             });
         let transformed = raw_bytes.map(|bytes| {
             let raw = String::from_utf8_lossy(&bytes);
-            MdxHtmlRewriter::rewrite_css_urls(&raw, &self.slot, &self.base_url)
+            let rewritten = MdxHtmlRewriter::rewrite_css_urls(&raw, &self.slot, &self.base_url);
+            Arc::new(rewritten.into_bytes())
         });
         if let Ok(mut guard) = self.css_cache.write() {
             guard.insert(cache_key, transformed.clone());
         }
-        transformed
+        transformed.map(|bytes| ResponseData {
+            data: bytes.as_ref().clone(),
+            mime: "text/css; charset=utf-8".to_string(),
+        })
     }
 
     fn render_html(&self, html: &str) -> Result<String, String> {
-        MdxHtmlRewriter::rewrite_html_with_css(html, &self.slot, &self.base_url, |href| {
-            self.resolve_inline_css(href)
-        })
-        .map_err(|e| e.to_string())
+        MdxHtmlRewriter::rewrite_html(html, &self.slot, &self.base_url).map_err(|e| e.to_string())
     }
 
     fn raw_resource(&self, key: &str) -> Option<ResponseData> {
@@ -220,15 +406,14 @@ impl LoadedDict {
     }
 
     pub fn resource(&self, key: &str) -> Option<ResponseData> {
-        let res = self.raw_resource(key)?;
-        if res.mime.eq_ignore_ascii_case("text/css")
-            || key
-                .split(['?', '#'])
-                .next()
-                .unwrap_or(key)
-                .to_ascii_lowercase()
-                .ends_with(".css")
-        {
+        let clean_key = key.split(['?', '#']).next().unwrap_or(key);
+        if clean_key.to_ascii_lowercase().ends_with(".css") {
+            return self.resolve_css_response(clean_key);
+        }
+        let res = self
+            .raw_resource(key)
+            .or_else(|| (clean_key != key).then(|| self.raw_resource(clean_key)).flatten())?;
+        if res.mime.eq_ignore_ascii_case("text/css") {
             let raw = String::from_utf8_lossy(&res.data);
             let rewritten = MdxHtmlRewriter::rewrite_css_urls(&raw, &self.slot, &self.base_url);
             return Some(ResponseData {
@@ -249,6 +434,8 @@ pub struct DictManager {
     dicts: RwLock<Vec<Arc<LoadedDict>>>,
     next_slot: AtomicU64,
     base_url: String,
+    cache: Arc<BlockCache>,
+    pool: WorkerPool,
 }
 
 /// Merge per-dictionary prefix suggestions with case-sensitive deduplication so
@@ -307,6 +494,11 @@ impl DictManager {
             dicts: RwLock::new(Vec::new()),
             next_slot: AtomicU64::new(0),
             base_url,
+            cache: Arc::new(BlockCache::new(
+                SHARED_KEY_CACHE_BYTES,
+                SHARED_RECORD_CACHE_BYTES,
+            )),
+            pool: WorkerPool::new(4),
         }
     }
 
@@ -315,22 +507,31 @@ impl DictManager {
     }
 
     pub fn open(&self, path: &str) -> Result<Vec<DictInfo>, String> {
+        if let Ok(guard) = self.dicts.read()
+            && guard.iter().any(|d| d.id == path)
+        {
+            return Ok(Self::list_locked(&guard));
+        }
         let slot = self.next_slot.fetch_add(1, Ordering::Relaxed).to_string();
-        let loaded = Arc::new(LoadedDict::new(path, slot, &self.base_url)?);
+        let loaded = Arc::new(LoadedDict::new(
+            path,
+            slot,
+            &self.base_url,
+            Arc::clone(&self.cache),
+        )?);
         let mut guard = self
             .dicts
             .write()
             .map_err(|_| "Dictionary lock poisoned".to_string())?;
-        if let Some(pos) = guard.iter().position(|d| d.id == path) {
-            guard[pos] = loaded;
-        } else {
+        if !guard.iter().any(|d| d.id == path) {
             guard.push(loaded);
         }
         Ok(Self::list_locked(&guard))
     }
 
-    /// Open multiple dictionaries in parallel using a bounded worker pool while
-    /// preserving the exact input order and collecting per-file errors.
+    /// Open multiple dictionaries in parallel using the fixed worker pool while
+    /// preserving the exact input order, reusing already-opened dicts, and
+    /// collecting per-file errors.
     pub fn open_many(&self, paths: &[String]) -> Result<OpenManyResult, String> {
         if paths.is_empty() {
             let guard = self
@@ -345,65 +546,52 @@ impl DictManager {
 
         // Preserve first occurrence order while deduplicating identical paths.
         let mut seen = HashSet::with_capacity(paths.len());
-        let unique: Vec<&str> = paths
+        let unique: Vec<String> = paths
             .iter()
-            .map(String::as_str)
-            .filter(|p| seen.insert(*p))
+            .filter(|p| seen.insert(p.as_str()))
+            .cloned()
             .collect();
 
-        let count = unique.len();
-        let workers = count.min(
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .clamp(1, 6),
-        );
-        let next_idx = AtomicUsize::new(0);
-        type LoadSlot = Mutex<Option<Result<Arc<LoadedDict>, String>>>;
-        let results: Vec<LoadSlot> = (0..count).map(|_| Mutex::new(None)).collect();
+        // Snapshot already-loaded dicts so WebView recreation is instantaneous
+        // and never re-parses open dictionary files.
+        let already_open: HashSet<String> = {
+            let guard = self
+                .dicts
+                .read()
+                .map_err(|_| "Dictionary lock poisoned".to_string())?;
+            guard.iter().map(|d| d.id.clone()).collect()
+        };
 
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                s.spawn(|| {
-                    loop {
-                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if i >= count {
-                            break;
-                        }
-                        let path = unique[i];
-                        let slot = self.next_slot.fetch_add(1, Ordering::Relaxed).to_string();
-                        let res = LoadedDict::new(path, slot, &self.base_url).map(Arc::new);
-                        if let Ok(mut cell) = results[i].lock() {
-                            *cell = Some(res);
-                        }
-                    }
-                });
-            }
-        });
+        let to_open: Vec<(String, String)> = unique
+            .iter()
+            .filter(|p| !already_open.contains(*p))
+            .map(|p| {
+                let slot = self.next_slot.fetch_add(1, Ordering::Relaxed).to_string();
+                (p.clone(), slot)
+            })
+            .collect();
+
+        let base_url = self.base_url.clone();
+        let cache = Arc::clone(&self.cache);
+        let results: Vec<(String, Result<Arc<LoadedDict>, String>)> =
+            self.pool.run_parallel(to_open, move |(path, slot)| {
+                let res = LoadedDict::new(&path, slot, &base_url, Arc::clone(&cache)).map(Arc::new);
+                (path, res)
+            });
 
         let mut guard = self
             .dicts
             .write()
             .map_err(|_| "Dictionary lock poisoned".to_string())?;
         let mut failures = Vec::new();
-        for (i, cell) in results.into_iter().enumerate() {
-            let path = unique[i];
-            match cell.into_inner().ok().flatten() {
-                Some(Ok(loaded)) => {
-                    if let Some(pos) = guard.iter().position(|d| d.id == path) {
-                        guard[pos] = loaded;
-                    } else {
+        for (path, res) in results {
+            match res {
+                Ok(loaded) => {
+                    if !guard.iter().any(|d| d.id == path) {
                         guard.push(loaded);
                     }
                 }
-                Some(Err(error)) => failures.push(OpenFailure {
-                    path: path.to_string(),
-                    error,
-                }),
-                None => failures.push(OpenFailure {
-                    path: path.to_string(),
-                    error: "Dictionary loader worker aborted".to_string(),
-                }),
+                Err(error) => failures.push(OpenFailure { path, error }),
             }
         }
 
@@ -414,12 +602,26 @@ impl DictManager {
     }
 
     pub fn close(&self, id: &str) -> Result<Vec<DictInfo>, String> {
-        let mut guard = self
-            .dicts
-            .write()
-            .map_err(|_| "Dictionary lock poisoned".to_string())?;
-        guard.retain(|d| d.id != id);
-        Ok(Self::list_locked(&guard))
+        let mut removed = Vec::new();
+        let list = {
+            let mut guard = self
+                .dicts
+                .write()
+                .map_err(|_| "Dictionary lock poisoned".to_string())?;
+            let mut i = 0;
+            while i < guard.len() {
+                if guard[i].id == id {
+                    removed.push(guard.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            Self::list_locked(&guard)
+        };
+        for dict in removed {
+            dict.clear_caches();
+        }
+        Ok(list)
     }
 
     pub fn query(&self, ids: &[String], word: &str) -> Vec<DictEntryResult> {
@@ -439,35 +641,11 @@ impl DictManager {
                 .filter_map(|d| d.query_entry(word))
                 .collect();
         }
-        let count = snapshot.len();
-        let workers = count.min(
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .clamp(1, 6),
-        );
-        let next_idx = AtomicUsize::new(0);
-        let slots: Vec<Mutex<Option<DictEntryResult>>> =
-            (0..count).map(|_| Mutex::new(None)).collect();
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                s.spawn(|| {
-                    loop {
-                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if i >= count {
-                            break;
-                        }
-                        let res = snapshot[i].query_entry(word);
-                        if let Ok(mut cell) = slots[i].lock() {
-                            *cell = res;
-                        }
-                    }
-                });
-            }
-        });
-        slots
+        let word = word.to_string();
+        self.pool
+            .run_parallel(snapshot, move |dict| dict.query_entry(&word))
             .into_iter()
-            .filter_map(|cell| cell.into_inner().ok().flatten())
+            .flatten()
             .collect()
     }
 
@@ -493,48 +671,25 @@ impl DictManager {
             return Ok(merge_suggestions(word, per_dict_lists, limit_usize));
         }
 
-        let count = snapshot.len();
-        let workers = count.min(
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .clamp(1, 6),
-        );
-        let next_idx = AtomicUsize::new(0);
-        let slots: Vec<Mutex<Vec<String>>> = (0..count).map(|_| Mutex::new(Vec::new())).collect();
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                s.spawn(|| {
-                    loop {
-                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if i >= count {
-                            break;
-                        }
-                        let hits = snapshot[i]
-                            .reader
-                            .suggest(word, limit_usize)
-                            .unwrap_or_default();
-                        if let Ok(mut cell) = slots[i].lock() {
-                            *cell = hits;
-                        }
-                    }
-                });
-            }
+        let word_owned = word.to_string();
+        let per_dict_lists = self.pool.run_parallel(snapshot, move |dict| {
+            dict.reader
+                .suggest(&word_owned, limit_usize)
+                .unwrap_or_default()
         });
-        let per_dict_lists = slots
-            .into_iter()
-            .filter_map(|cell| cell.into_inner().ok());
         Ok(merge_suggestions(word, per_dict_lists, limit_usize))
     }
 
     pub fn trim_caches(&self) {
+        self.cache.clear();
         let snapshot: Vec<Arc<LoadedDict>> = match self.dicts.read() {
             Ok(guard) => guard.iter().cloned().collect(),
             Err(_) => return,
         };
         for dict in &snapshot {
-            dict.reader.clear_caches();
+            dict.clear_caches();
         }
+        trim_os_allocator();
     }
 
     pub fn resource(&self, id_or_slot: &str, key: &str) -> Option<ResponseData> {
@@ -615,5 +770,105 @@ mod tests {
         assert_eq!(res.failures.len(), 2);
         assert_eq!(res.failures[0].path, "/nonexistent/a.mdx");
         assert_eq!(res.failures[1].path, "/nonexistent/b.mdx");
+    }
+
+    #[test]
+    fn render_html_rewrites_css_link_and_resource_serves_cached_css() {
+        let dir = std::env::temp_dir().join(format!(
+            "lexilo_css_http_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("oald.css"), ".a { background: url(bg.png); }").unwrap();
+
+        let header_xml = r#"<Dictionary GeneratedByEngineVersion="2.0" RequiredEngineVersion="2.0" Format="Html" KeyCaseSensitive="No" StripKey="Yes" Encrypted="0" Title="CSS Test" Encoding="UTF-8" StyleSheet=""/>"#;
+        let header_bytes = header_xml.as_bytes();
+        let adler32 = |data: &[u8]| -> u32 {
+            let mut a: u32 = 1;
+            let mut b: u32 = 0;
+            for &byte in data {
+                a = (a + byte as u32) % 65521;
+                b = (b + a) % 65521;
+            }
+            (b << 16) | a
+        };
+        let pack = |payload: &[u8]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&[0, 0, 0, 0]);
+            out.extend_from_slice(&adler32(payload).to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        };
+        let rec_plain = br#"<link rel="stylesheet" href="sub/oald.css"><p>hi</p>"#;
+        let rec_block = pack(rec_plain);
+        let mut key_plain = Vec::new();
+        key_plain.extend_from_slice(&0u64.to_be_bytes());
+        key_plain.extend_from_slice(b"hi");
+        key_plain.push(0);
+        let key_block = pack(&key_plain);
+        let mut kb_info_plain = Vec::new();
+        kb_info_plain.extend_from_slice(&1u64.to_be_bytes());
+        kb_info_plain.extend_from_slice(&2u16.to_be_bytes());
+        kb_info_plain.extend_from_slice(b"hi");
+        kb_info_plain.push(0);
+        kb_info_plain.extend_from_slice(&2u16.to_be_bytes());
+        kb_info_plain.extend_from_slice(b"hi");
+        kb_info_plain.push(0);
+        kb_info_plain.extend_from_slice(&(key_block.len() as u64).to_be_bytes());
+        kb_info_plain.extend_from_slice(&(key_plain.len() as u64).to_be_bytes());
+        let kb_info_block = pack(&kb_info_plain);
+        let mut key_sec_hdr = Vec::with_capacity(44);
+        key_sec_hdr.extend_from_slice(&1u64.to_be_bytes());
+        key_sec_hdr.extend_from_slice(&1u64.to_be_bytes());
+        key_sec_hdr.extend_from_slice(&(kb_info_plain.len() as u64).to_be_bytes());
+        key_sec_hdr.extend_from_slice(&(kb_info_block.len() as u64).to_be_bytes());
+        key_sec_hdr.extend_from_slice(&(key_block.len() as u64).to_be_bytes());
+        key_sec_hdr.extend_from_slice(&adler32(&key_sec_hdr).to_be_bytes());
+        let mut rec_info = Vec::with_capacity(16);
+        rec_info.extend_from_slice(&(rec_block.len() as u64).to_be_bytes());
+        rec_info.extend_from_slice(&(rec_plain.len() as u64).to_be_bytes());
+        let mut rec_sec_hdr = Vec::with_capacity(32);
+        rec_sec_hdr.extend_from_slice(&1u64.to_be_bytes());
+        rec_sec_hdr.extend_from_slice(&1u64.to_be_bytes());
+        rec_sec_hdr.extend_from_slice(&(rec_info.len() as u64).to_be_bytes());
+        rec_sec_hdr.extend_from_slice(&(rec_block.len() as u64).to_be_bytes());
+        let mut file_bytes = Vec::new();
+        file_bytes.extend_from_slice(&(header_bytes.len() as u32).to_be_bytes());
+        file_bytes.extend_from_slice(header_bytes);
+        file_bytes.extend_from_slice(&adler32(header_bytes).to_le_bytes());
+        file_bytes.extend_from_slice(&key_sec_hdr);
+        file_bytes.extend_from_slice(&kb_info_block);
+        file_bytes.extend_from_slice(&key_block);
+        file_bytes.extend_from_slice(&rec_sec_hdr);
+        file_bytes.extend_from_slice(&rec_info);
+        file_bytes.extend_from_slice(&rec_block);
+
+        let mdx_path = dir.join("test.mdx");
+        std::fs::write(&mdx_path, &file_bytes).unwrap();
+        let mdx_str = mdx_path.to_string_lossy().into_owned();
+
+        let mgr = DictManager::new("http://127.0.0.1:9999/t/service/".into());
+        let r1 = mgr.open_many(std::slice::from_ref(&mdx_str)).unwrap();
+        assert_eq!(r1.dicts.len(), 1);
+        // Re-opening via open_many reuses the already-loaded instance idempotently.
+        let r2 = mgr.open_many(std::slice::from_ref(&mdx_str)).unwrap();
+        assert_eq!(r2.dicts.len(), 1);
+
+        let hits = mgr.query(std::slice::from_ref(&mdx_str), "hi");
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].html.contains("<link"));
+        assert!(!hits[0].html.contains("<style>"));
+
+        let css = mgr.resource("0", "/oald.css").expect("css resource");
+        assert_eq!(css.mime, "text/css; charset=utf-8");
+        let css_text = String::from_utf8(css.data).unwrap();
+        assert!(css_text.contains("mdd?dict=0&key=/bg.png"));
+
+        mgr.trim_caches();
+        let css_after = mgr.resource("0", "/oald.css").expect("css after trim");
+        assert_eq!(String::from_utf8(css_after.data).unwrap(), css_text);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,6 +1,6 @@
 use std::collections::HashSet;
-use std::num::NonZeroUsize;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use lru::LruCache;
@@ -11,57 +11,132 @@ use crate::header::{
     ContentType, DbHeader, escape_text_to_html, expand_compact_stylesheet,
 };
 use crate::io::{PositionedFile, SliceReader, decode_bytes};
-use crate::sort_key::{compare_sort_key, make_sort_key, make_sort_key_for_query};
+use crate::sort_key::{
+    compare_sort_key, make_sort_key, make_sort_key_for_query, make_sort_key_into,
+};
 
-const KEY_CACHE_CAP: usize = 16;
-const RECORD_CACHE_CAP: usize = 16;
-const MAX_RECORD_CACHE_BYTES: usize = 8 * 1024 * 1024;
-const MAX_CACHED_RECORD_BLOCK_BYTES: usize = 2 * 1024 * 1024;
+const STANDALONE_KEY_CACHE_BYTES: usize = 2 * 1024 * 1024;
+const STANDALONE_RECORD_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CACHED_BLOCK_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CACHE_ENTRIES: usize = 256;
 const MAX_LINK_HOPS: usize = 16;
 const MAX_DUPLICATE_ENTRIES: usize = 12;
 
-struct ByteBoundedRecordCache {
-    lru: LruCache<usize, Arc<Vec<u8>>>,
+static NEXT_READER_ID: AtomicU64 = AtomicU64::new(1);
+
+struct ByteBoundedCache<V> {
+    lru: LruCache<(u64, usize), (V, usize)>,
     current_bytes: usize,
+    max_bytes: usize,
+    max_entry_bytes: usize,
+    max_entries: usize,
 }
 
-impl ByteBoundedRecordCache {
-    fn new() -> Self {
+impl<V> ByteBoundedCache<V> {
+    fn new(max_bytes: usize, max_entry_bytes: usize, max_entries: usize) -> Self {
         Self {
             lru: LruCache::unbounded(),
             current_bytes: 0,
+            max_bytes,
+            max_entry_bytes,
+            max_entries,
         }
     }
 
-    fn get(&mut self, idx: &usize) -> Option<&Arc<Vec<u8>>> {
-        self.lru.get(idx)
+    fn get(&mut self, key: &(u64, usize)) -> Option<&V> {
+        self.lru.get(key).map(|(v, _)| v)
     }
 
-    fn put(&mut self, idx: usize, val: Arc<Vec<u8>>) {
-        let len = val.len();
-        if len > MAX_CACHED_RECORD_BLOCK_BYTES {
+    fn put(&mut self, key: (u64, usize), val: V, byte_size: usize) {
+        if self.max_bytes == 0
+            || self.max_entries == 0
+            || byte_size > self.max_entry_bytes
+            || byte_size > self.max_bytes
+        {
             return;
         }
-        if let Some(old) = self.lru.pop(&idx) {
-            self.current_bytes = self.current_bytes.saturating_sub(old.len());
+        if let Some((_, old_size)) = self.lru.pop(&key) {
+            self.current_bytes = self.current_bytes.saturating_sub(old_size);
         }
         while !self.lru.is_empty()
-            && (self.lru.len() >= RECORD_CACHE_CAP
-                || self.current_bytes.saturating_add(len) > MAX_RECORD_CACHE_BYTES)
+            && (self.lru.len() >= self.max_entries
+                || self.current_bytes.saturating_add(byte_size) > self.max_bytes)
         {
-            if let Some((_, evicted)) = self.lru.pop_lru() {
-                self.current_bytes = self.current_bytes.saturating_sub(evicted.len());
+            if let Some((_, (_, evicted_size))) = self.lru.pop_lru() {
+                self.current_bytes = self.current_bytes.saturating_sub(evicted_size);
             } else {
                 break;
             }
         }
-        self.lru.put(idx, val);
-        self.current_bytes = self.current_bytes.saturating_add(len);
+        self.lru.put(key, (val, byte_size));
+        self.current_bytes = self.current_bytes.saturating_add(byte_size);
     }
 
     fn clear(&mut self) {
         self.lru.clear();
         self.current_bytes = 0;
+    }
+
+    fn evict_reader(&mut self, reader_id: u64) {
+        let keys: Vec<(u64, usize)> = self
+            .lru
+            .iter()
+            .filter(|((rid, _), _)| *rid == reader_id)
+            .map(|(k, _)| *k)
+            .collect();
+        for key in keys {
+            if let Some((_, evicted_size)) = self.lru.pop(&key) {
+                self.current_bytes = self.current_bytes.saturating_sub(evicted_size);
+            }
+        }
+    }
+}
+
+/// Shared, byte-bounded block cache usable across multiple open dictionaries.
+pub struct BlockCache {
+    key_cache: Mutex<ByteBoundedCache<Arc<KeyBlock>>>,
+    record_cache: Mutex<ByteBoundedCache<Arc<Vec<u8>>>>,
+}
+
+impl BlockCache {
+    pub fn new(max_key_bytes: usize, max_record_bytes: usize) -> Self {
+        Self {
+            key_cache: Mutex::new(ByteBoundedCache::new(
+                max_key_bytes,
+                MAX_CACHED_BLOCK_BYTES,
+                MAX_CACHE_ENTRIES,
+            )),
+            record_cache: Mutex::new(ByteBoundedCache::new(
+                max_record_bytes,
+                MAX_CACHED_BLOCK_BYTES,
+                MAX_CACHE_ENTRIES,
+            )),
+        }
+    }
+
+    pub fn default_standalone() -> Arc<Self> {
+        Arc::new(Self::new(
+            STANDALONE_KEY_CACHE_BYTES,
+            STANDALONE_RECORD_CACHE_BYTES,
+        ))
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut cache) = self.key_cache.lock() {
+            cache.clear();
+        }
+        if let Ok(mut cache) = self.record_cache.lock() {
+            cache.clear();
+        }
+    }
+
+    pub fn evict_reader(&self, reader_id: u64) {
+        if let Ok(mut cache) = self.key_cache.lock() {
+            cache.evict_reader(reader_id);
+        }
+        if let Ok(mut cache) = self.record_cache.lock() {
+            cache.evict_reader(reader_id);
+        }
     }
 }
 
@@ -90,11 +165,11 @@ impl<'a> KeyCursor<'a> {
         }
     }
 
-    fn next_entry(&mut self) -> Result<Option<&KeyEntry>> {
+    fn next_entry(&mut self) -> Result<Option<(&[u8], u64, u64)>> {
         if self.remaining == 0 {
             return Ok(None);
         }
-        while self.local_idx >= self.block.entries.len() {
+        while self.local_idx >= self.block.entry_count() {
             let next_block_idx = self.block_idx + 1;
             if next_block_idx >= self.reader.key_block_infos.len() {
                 self.remaining = 0;
@@ -107,7 +182,16 @@ impl<'a> KeyCursor<'a> {
         let idx = self.local_idx;
         self.local_idx += 1;
         self.remaining -= 1;
-        Ok(Some(&self.block.entries[idx]))
+        let raw_key = self
+            .block
+            .raw_key(idx)
+            .ok_or_else(|| MdxError::OutOfRange(format!("local key index {idx}")))?;
+        let record_offset = self
+            .block
+            .record_offset(idx)
+            .ok_or_else(|| MdxError::OutOfRange(format!("local key offset {idx}")))?;
+        let entry_no = self.block.entry_no(idx);
+        Ok(Some((raw_key, record_offset, entry_no)))
     }
 }
 
@@ -128,42 +212,87 @@ pub struct KeyEntry {
 struct KeyBlockInfo {
     entry_count: u64,
     first_entry_no: u64,
-    first_sort_key: Vec<u8>,
-    last_sort_key: Vec<u8>,
+    first_sort_key: Box<[u8]>,
+    last_sort_key: Box<[u8]>,
     comp_size: u64,
     decomp_size: u64,
     comp_offset: u64,
 }
 
 struct KeyBlock {
-    entries: Vec<KeyEntry>,
+    /// Raw decompressed key block bytes: repeating `[offset_be (4|8B)][raw_key][nul (1|2B)]`.
+    raw: Box<[u8]>,
+    /// Byte start offset in `raw` for each entry, plus 1 final sentinel offset.
+    entry_starts: Box<[u32]>,
+    first_entry_no: u64,
+    is_v2: bool,
+    is_utf16: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct RecordBlockInfo {
-    comp_size: u64,
-    decomp_size: u64,
-    comp_offset: u64,
-    decomp_offset: u64,
+impl KeyBlock {
+    fn entry_count(&self) -> usize {
+        self.entry_starts.len().saturating_sub(1)
+    }
+
+    fn byte_size(&self) -> usize {
+        self.raw.len()
+            + self.entry_starts.len() * std::mem::size_of::<u32>()
+            + std::mem::size_of::<KeyBlock>()
+    }
+
+    fn record_offset(&self, local_idx: usize) -> Option<u64> {
+        let start = *self.entry_starts.get(local_idx)? as usize;
+        if local_idx + 1 >= self.entry_starts.len() {
+            return None;
+        }
+        if self.is_v2 {
+            let b = self.raw.get(start..start + 8)?;
+            Some(u64::from_be_bytes([
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            ]))
+        } else {
+            let b = self.raw.get(start..start + 4)?;
+            Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as u64)
+        }
+    }
+
+    fn raw_key(&self, local_idx: usize) -> Option<&[u8]> {
+        let offset_len = if self.is_v2 { 8 } else { 4 };
+        let term_len = if self.is_utf16 { 2 } else { 1 };
+        let start = (*self.entry_starts.get(local_idx)? as usize).checked_add(offset_len)?;
+        let end = (*self.entry_starts.get(local_idx + 1)? as usize).checked_sub(term_len)?;
+        if end < start {
+            return None;
+        }
+        self.raw.get(start..end)
+    }
+
+    fn entry_no(&self, local_idx: usize) -> u64 {
+        self.first_entry_no + local_idx as u64
+    }
 }
 
 /// Thread-safe (`Send + Sync`) low-level reader for a single MDict v1.2 / v2.0
 /// `.mdx` or `.mdd` file.
 pub struct DictFileReader {
+    reader_id: u64,
     file: PositionedFile,
     pub header: DbHeader,
-    key_block_infos: Vec<KeyBlockInfo>,
+    key_block_infos: Box<[KeyBlockInfo]>,
     key_data_offset: u64,
     total_entries: u64,
-    record_block_infos: Vec<RecordBlockInfo>,
+    /// Prefix-sum `(comp_offset, decomp_offset)` table with 1 final sentinel entry.
+    record_block_offsets: Box<[(u64, u64)]>,
     record_data_offset: u64,
-    total_record_decomp_len: u64,
-    key_cache: Mutex<LruCache<usize, Arc<KeyBlock>>>,
-    record_cache: Mutex<ByteBoundedRecordCache>,
+    cache: Arc<BlockCache>,
 }
 
 impl DictFileReader {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_cache(path, BlockCache::default_standalone())
+    }
+
+    pub fn open_with_cache(path: &Path, cache: Arc<BlockCache>) -> Result<Self> {
         let file = PositionedFile::open(path)?;
         let header = DbHeader::read_from(&file)?;
         let is_v2 = header.version.is_v2();
@@ -256,31 +385,47 @@ impl DictFileReader {
         // 4. Record block index table.
         let rec_info_offset = checked_add(record_section_offset, rec_hdr_len)?;
         let rec_info_bytes = file.read_exact_at(rec_info_offset, rec_info_size as usize)?;
-        let (record_block_infos, total_record_decomp_len) =
+        let (record_block_offsets, _total_record_decomp_len) =
             parse_record_block_infos(&rec_info_bytes, num_rec_blocks, is_v2)?;
         let record_data_offset = checked_add(rec_info_offset, rec_info_size)?;
 
         Ok(Self {
+            reader_id: NEXT_READER_ID.fetch_add(1, Ordering::Relaxed),
             file,
             header,
-            key_block_infos,
+            key_block_infos: key_block_infos.into_boxed_slice(),
             key_data_offset,
             total_entries: num_entries,
-            record_block_infos,
+            record_block_offsets,
             record_data_offset,
-            total_record_decomp_len,
-            key_cache: Mutex::new(LruCache::new(NonZeroUsize::new(KEY_CACHE_CAP).unwrap())),
-            record_cache: Mutex::new(ByteBoundedRecordCache::new()),
+            cache,
         })
     }
 
+    fn record_block_count(&self) -> usize {
+        self.record_block_offsets.len().saturating_sub(1)
+    }
+
+    fn record_block_info(&self, idx: usize) -> Option<(u64, u64, u64, u64)> {
+        let &(comp_offset, decomp_offset) = self.record_block_offsets.get(idx)?;
+        let &(next_comp_offset, next_decomp_offset) = self.record_block_offsets.get(idx + 1)?;
+        Some((
+            comp_offset,
+            next_comp_offset.saturating_sub(comp_offset),
+            decomp_offset,
+            next_decomp_offset.saturating_sub(decomp_offset),
+        ))
+    }
+
+    fn total_record_decomp_len(&self) -> u64 {
+        self.record_block_offsets
+            .last()
+            .map(|&(_, decomp)| decomp)
+            .unwrap_or(0)
+    }
+
     pub fn clear_caches(&self) {
-        if let Ok(mut cache) = self.key_cache.lock() {
-            cache.clear();
-        }
-        if let Ok(mut cache) = self.record_cache.lock() {
-            cache.clear();
-        }
+        self.cache.evict_reader(self.reader_id);
     }
 
     pub fn entry_count(&self) -> u64 {
@@ -288,8 +433,9 @@ impl DictFileReader {
     }
 
     fn load_key_block(&self, block_idx: usize) -> Result<Arc<KeyBlock>> {
-        if let Ok(mut cache) = self.key_cache.lock()
-            && let Some(blk) = cache.get(&block_idx)
+        let cache_key = (self.reader_id, block_idx);
+        if let Ok(mut cache) = self.cache.key_cache.lock()
+            && let Some(blk) = cache.get(&cache_key)
         {
             return Ok(Arc::clone(blk));
         }
@@ -303,59 +449,84 @@ impl DictFileReader {
         let raw = self.file.read_exact_at(file_offset, info.comp_size as usize)?;
         let data = decode_block(&raw, info.decomp_size as usize)?;
 
-        let mut r = SliceReader::new(&data);
-        let is_v2 = self.header.version.is_v2();
-        let fold_case = self.header.fold_case();
-        let strip_key = self.header.effective_strip_key();
-        let mut entries = Vec::with_capacity(info.entry_count as usize);
-
-        for i in 0..info.entry_count {
-            let record_offset = r.read_uint(is_v2)?;
-            let raw_key = r.read_cstr(self.header.is_utf16)?;
-            let key = decode_bytes(raw_key, self.header.encoding, self.header.is_utf16);
-            let sort_key = make_sort_key(
-                raw_key,
-                fold_case,
-                strip_key,
-                self.header.is_utf16,
-                &self.header.encoding_label,
-            )?;
-            entries.push(KeyEntry {
-                key,
-                sort_key,
-                record_offset,
-                entry_no: info.first_entry_no + i,
-            });
+        if data.len() > u32::MAX as usize {
+            return Err(MdxError::InvalidFormat(
+                "key block size exceeds u32 offset limit".into(),
+            ));
         }
 
-        let blk = Arc::new(KeyBlock { entries });
-        if let Ok(mut cache) = self.key_cache.lock() {
-            cache.put(block_idx, Arc::clone(&blk));
+        let mut r = SliceReader::new(&data);
+        let is_v2 = self.header.version.is_v2();
+        let is_utf16 = self.header.is_utf16;
+        let entry_cap = (info.entry_count as usize).saturating_add(1);
+        let mut entry_starts = Vec::with_capacity(entry_cap);
+
+        for _ in 0..info.entry_count {
+            entry_starts.push(r.pos() as u32);
+            let _ = r.read_uint(is_v2)?;
+            let _ = r.read_cstr(is_utf16)?;
+        }
+        entry_starts.push(r.pos() as u32);
+
+        let blk = Arc::new(KeyBlock {
+            raw: data.into_boxed_slice(),
+            entry_starts: entry_starts.into_boxed_slice(),
+            first_entry_no: info.first_entry_no,
+            is_v2,
+            is_utf16,
+        });
+        let byte_size = blk.byte_size();
+        if let Ok(mut cache) = self.cache.key_cache.lock() {
+            cache.put(cache_key, Arc::clone(&blk), byte_size);
         }
         Ok(blk)
     }
 
     fn load_record_block(&self, block_idx: usize) -> Result<Arc<Vec<u8>>> {
-        if let Ok(mut cache) = self.record_cache.lock()
-            && let Some(blk) = cache.get(&block_idx)
+        let cache_key = (self.reader_id, block_idx);
+        if let Ok(mut cache) = self.cache.record_cache.lock()
+            && let Some(blk) = cache.get(&cache_key)
         {
             return Ok(Arc::clone(blk));
         }
 
-        let info = self
-            .record_block_infos
-            .get(block_idx)
+        let (comp_offset, comp_size, _decomp_offset, decomp_size) = self
+            .record_block_info(block_idx)
             .ok_or_else(|| MdxError::OutOfRange(format!("record block index {block_idx}")))?;
 
-        let file_offset = checked_add(self.record_data_offset, info.comp_offset)?;
-        let raw = self.file.read_exact_at(file_offset, info.comp_size as usize)?;
-        let data = decode_block(&raw, info.decomp_size as usize)?;
+        let file_offset = checked_add(self.record_data_offset, comp_offset)?;
+        let raw = self.file.read_exact_at(file_offset, comp_size as usize)?;
+        let data = decode_block(&raw, decomp_size as usize)?;
+        let byte_size = data.len();
 
         let blk = Arc::new(data);
-        if let Ok(mut cache) = self.record_cache.lock() {
-            cache.put(block_idx, Arc::clone(&blk));
+        if let Ok(mut cache) = self.cache.record_cache.lock() {
+            cache.put(cache_key, Arc::clone(&blk), byte_size);
         }
         Ok(blk)
+    }
+
+    fn decode_key_entry(&self, blk: &KeyBlock, local_idx: usize) -> Result<KeyEntry> {
+        let raw_key = blk
+            .raw_key(local_idx)
+            .ok_or_else(|| MdxError::OutOfRange(format!("local key index {local_idx}")))?;
+        let record_offset = blk
+            .record_offset(local_idx)
+            .ok_or_else(|| MdxError::OutOfRange(format!("local key offset {local_idx}")))?;
+        let key = decode_bytes(raw_key, self.header.encoding, self.header.is_utf16);
+        let sort_key = make_sort_key(
+            raw_key,
+            self.header.fold_case(),
+            self.header.effective_strip_key(),
+            self.header.is_utf16,
+            &self.header.encoding_label,
+        )?;
+        Ok(KeyEntry {
+            key,
+            sort_key,
+            record_offset,
+            entry_no: blk.entry_no(local_idx),
+        })
     }
 
     /// Retrieve key metadata by 0-based `entry_no`.
@@ -370,10 +541,7 @@ impl DictFileReader {
         let info = &self.key_block_infos[block_idx];
         let blk = self.load_key_block(block_idx)?;
         let local_idx = (entry_no - info.first_entry_no) as usize;
-        blk.entries
-            .get(local_idx)
-            .cloned()
-            .ok_or_else(|| MdxError::OutOfRange(format!("local key index {local_idx}")))
+        self.decode_key_entry(&blk, local_idx)
     }
 
     fn find_key_block_by_entry_no(&self, entry_no: u64) -> Result<usize> {
@@ -452,12 +620,21 @@ impl DictFileReader {
         let blk = self.load_key_block(block_idx)?;
 
         use std::cmp::Ordering;
+        let fold_case = self.header.fold_case();
+        let strip_key = self.header.effective_strip_key();
+        let is_utf16 = self.header.is_utf16;
+        let encoding_label = &self.header.encoding_label;
+        let mut sk_buf = Vec::new();
         let mut lo = 0usize;
-        let mut hi = blk.entries.len();
+        let mut hi = blk.entry_count();
         let mut found = None;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            match compare_sort_key(&blk.entries[mid].sort_key, query_sk, prefix) {
+            let raw_key = blk
+                .raw_key(mid)
+                .ok_or_else(|| MdxError::OutOfRange(format!("local key index {mid}")))?;
+            make_sort_key_into(raw_key, fold_case, strip_key, is_utf16, encoding_label, &mut sk_buf)?;
+            match compare_sort_key(&sk_buf, query_sk, prefix) {
                 Ordering::Less => lo = mid + 1,
                 Ordering::Greater => hi = mid,
                 Ordering::Equal => {
@@ -471,9 +648,10 @@ impl DictFileReader {
 
     /// Find the leftmost entry matching `query_sk` (exact sort key or prefix sort key).
     fn find_first_entry_by_sort_key(&self, query_sk: &[u8], prefix: bool) -> Result<Option<KeyEntry>> {
-        Ok(self
-            .find_first_entry_pos(query_sk, prefix)?
-            .map(|(_, blk, i)| blk.entries[i].clone()))
+        match self.find_first_entry_pos(query_sk, prefix)? {
+            Some((_, blk, i)) => Ok(Some(self.decode_key_entry(&blk, i)?)),
+            None => Ok(None),
+        }
     }
 
     /// Find the leftmost entry matching `word` (exact sort key or prefix sort key).
@@ -501,25 +679,43 @@ impl DictFileReader {
             return Ok(Vec::new());
         };
         let word_lower = word.to_lowercase();
+        let fold_case = self.header.fold_case();
+        let strip_key = self.header.effective_strip_key();
+        let is_utf16 = self.header.is_utf16;
+        let encoding = self.header.encoding;
+        let encoding_label = &self.header.encoding_label;
+        let mut sk_buf = Vec::new();
 
         let mut exact_case = Vec::new();
         let mut case_insensitive = Vec::new();
         let max_scan = (max_entries.saturating_mul(16)).max(256) as u64;
         let mut cursor = KeyCursor::new(self, block_idx, blk, local_idx, max_scan);
 
-        while let Some(entry) = cursor.next_entry()? {
-            if entry.sort_key != query_sk {
+        while let Some((raw_key, record_offset, entry_no)) = cursor.next_entry()? {
+            make_sort_key_into(raw_key, fold_case, strip_key, is_utf16, encoding_label, &mut sk_buf)?;
+            if sk_buf.as_slice() != query_sk {
                 break;
             }
-            if entry.key == word {
-                exact_case.push(entry.clone());
+            let key = decode_bytes(raw_key, encoding, is_utf16);
+            if key == word {
+                exact_case.push(KeyEntry {
+                    key,
+                    sort_key: sk_buf.clone(),
+                    record_offset,
+                    entry_no,
+                });
                 if exact_case.len() >= max_entries {
                     break;
                 }
-            } else if entry.key.to_lowercase() == word_lower
+            } else if key.to_lowercase() == word_lower
                 && case_insensitive.len() < max_entries
             {
-                case_insensitive.push(entry.clone());
+                case_insensitive.push(KeyEntry {
+                    key,
+                    sort_key: sk_buf.clone(),
+                    record_offset,
+                    entry_no,
+                });
             }
         }
 
@@ -552,6 +748,12 @@ impl DictFileReader {
         };
 
         let word_lower = word.to_lowercase();
+        let fold_case = self.header.fold_case();
+        let strip_key = self.header.effective_strip_key();
+        let is_utf16 = self.header.is_utf16;
+        let encoding = self.header.encoding;
+        let encoding_label = &self.header.encoding_label;
+        let mut sk_buf = Vec::new();
         let max_scan = (limit.saturating_mul(8)).max(128) as u64;
         let mut cursor = KeyCursor::new(self, block_idx, blk, local_idx, max_scan);
         let mut seen: HashSet<String> = HashSet::with_capacity(limit.saturating_mul(2));
@@ -561,19 +763,20 @@ impl DictFileReader {
         let mut other_case_prefix = Vec::with_capacity(limit);
         let mut misses = 0usize;
 
-        while let Some(entry) = cursor.next_entry()? {
-            let in_sort_prefix = entry.sort_key.starts_with(&query_sk);
-            let key_lower = entry.key.to_lowercase();
-            let matches_prefix = if self.header.fold_case() {
+        while let Some((raw_key, _record_offset, _entry_no)) = cursor.next_entry()? {
+            make_sort_key_into(raw_key, fold_case, strip_key, is_utf16, encoding_label, &mut sk_buf)?;
+            let in_sort_prefix = sk_buf.starts_with(&query_sk);
+            let key = decode_bytes(raw_key, encoding, is_utf16);
+            let key_lower = key.to_lowercase();
+            let matches_prefix = if fold_case {
                 key_lower.starts_with(&word_lower)
             } else {
-                entry.key.starts_with(word)
+                key.starts_with(word)
             };
 
             if matches_prefix {
                 misses = 0;
-                if !seen.contains(entry.key.as_str()) {
-                    let key = entry.key.clone();
+                if !seen.contains(key.as_str()) {
                     seen.insert(key.clone());
                     if key == word {
                         exact_case_exact = Some(key);
@@ -588,7 +791,7 @@ impl DictFileReader {
                 let exact_tier_count = usize::from(exact_case_exact.is_some())
                     + other_case_exact.len()
                     + exact_case_prefix.len();
-                if entry.sort_key != query_sk && exact_tier_count >= limit {
+                if sk_buf.as_slice() != query_sk && exact_tier_count >= limit {
                     break;
                 }
             } else if in_sort_prefix {
@@ -620,12 +823,12 @@ impl DictFileReader {
 
     fn find_record_block(&self, record_offset: u64) -> Result<usize> {
         let mut lo = 0usize;
-        let mut hi = self.record_block_infos.len();
+        let mut hi = self.record_block_count();
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let b = &self.record_block_infos[mid];
-            let end = b.decomp_offset.saturating_add(b.decomp_size);
-            if record_offset < b.decomp_offset {
+            let decomp_offset = self.record_block_offsets[mid].1;
+            let end = self.record_block_offsets[mid + 1].1;
+            if record_offset < decomp_offset {
                 hi = mid;
             } else if record_offset >= end {
                 lo = mid + 1;
@@ -651,22 +854,18 @@ impl DictFileReader {
         let blk = self.load_key_block(block_idx)?;
         let local_idx = (entry_no - info.first_entry_no) as usize;
         let start = blk
-            .entries
-            .get(local_idx)
-            .ok_or_else(|| MdxError::OutOfRange(format!("local key index {local_idx}")))?
-            .record_offset;
+            .record_offset(local_idx)
+            .ok_or_else(|| MdxError::OutOfRange(format!("local key index {local_idx}")))?;
         let next_offset = if entry_no + 1 >= self.total_entries {
-            self.total_record_decomp_len
-        } else if let Some(next_entry) = blk.entries.get(local_idx + 1) {
-            next_entry.record_offset
+            self.total_record_decomp_len()
+        } else if let Some(next_entry_offset) = blk.record_offset(local_idx + 1) {
+            next_entry_offset
         } else {
             let next_blk_idx = block_idx + 1;
             let next_blk = self.load_key_block(next_blk_idx)?;
             next_blk
-                .entries
-                .first()
+                .record_offset(0)
                 .ok_or_else(|| MdxError::OutOfRange(format!("empty key block {next_blk_idx}")))?
-                .record_offset
         };
         let raw_len = next_offset.checked_sub(start).ok_or_else(|| {
             MdxError::InvalidFormat(format!(
@@ -687,10 +886,12 @@ impl DictFileReader {
         }
 
         let mut block_idx = self.find_record_block(start)?;
-        let info = self.record_block_infos[block_idx];
+        let (_, _, decomp_offset, _) = self
+            .record_block_info(block_idx)
+            .ok_or_else(|| MdxError::OutOfRange(format!("record block index {block_idx}")))?;
         let block = self.load_record_block(block_idx)?;
 
-        let local_start = (start - info.decomp_offset) as usize;
+        let local_start = (start - decomp_offset) as usize;
         if let Some(end) = local_start.checked_add(len)
             && end <= block.len()
         {
@@ -703,11 +904,12 @@ impl DictFileReader {
             )));
         }
 
+        let num_rec_blocks = self.record_block_count();
         let mut out = Vec::with_capacity(len);
         out.extend_from_slice(&block[local_start..]);
         while out.len() < len {
             block_idx += 1;
-            if block_idx >= self.record_block_infos.len() {
+            if block_idx >= num_rec_blocks {
                 return Err(MdxError::OutOfRange(format!(
                     "record span [{start}..{}) extends past final record block",
                     start.saturating_add(len as u64)
@@ -782,17 +984,62 @@ impl DictFileReader {
     }
 }
 
+struct LazyMddVolume {
+    path: PathBuf,
+    reader: Mutex<Option<Arc<DictFileReader>>>,
+}
+
+impl LazyMddVolume {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            reader: Mutex::new(None),
+        }
+    }
+
+    fn get_or_open(&self, cache: &Arc<BlockCache>) -> Result<Arc<DictFileReader>> {
+        if let Ok(guard) = self.reader.lock()
+            && let Some(r) = guard.as_ref()
+        {
+            return Ok(Arc::clone(r));
+        }
+        let opened = Arc::new(DictFileReader::open_with_cache(&self.path, Arc::clone(cache))?);
+        if let Ok(mut guard) = self.reader.lock() {
+            if let Some(existing) = guard.as_ref() {
+                return Ok(Arc::clone(existing));
+            }
+            *guard = Some(Arc::clone(&opened));
+        }
+        Ok(opened)
+    }
+
+    fn clear_and_unload(&self) {
+        let taken = self.reader.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(r) = taken {
+            r.clear_caches();
+        }
+    }
+}
+
 /// Multi-volume `.mdd` resource reader (`.mdd`, `.1.mdd`, `.2.mdd`, ...) with
-/// canonicalized filesystem override protection.
+/// lazy volume opening and canonicalized filesystem override protection.
 pub struct MddReader {
-    volumes: Vec<DictFileReader>,
+    volumes: Vec<LazyMddVolume>,
     canon_dir: Option<PathBuf>,
+    cache: Arc<BlockCache>,
 }
 
 impl MddReader {
-    /// Discover and open `.mdd` and consecutive `.1.mdd`, `.2.mdd`, ... volumes
-    /// next to `mdx_path`. Stops scanning immediately on the first missing index.
+    /// Discover `.mdd` and consecutive `.1.mdd`, `.2.mdd`, ... volumes next to
+    /// `mdx_path` without eagerly parsing them. Stops on the first missing index.
     pub fn open_for_mdx(mdx_path: &Path) -> Result<Option<Self>> {
+        Self::open_for_mdx_with_cache(mdx_path, BlockCache::default_standalone())
+    }
+
+    pub fn open_for_mdx_with_cache(
+        mdx_path: &Path,
+        cache: Arc<BlockCache>,
+    ) -> Result<Option<Self>> {
         let canon_dir = mdx_path
             .parent()
             .and_then(|d| std::fs::canonicalize(d).ok());
@@ -800,7 +1047,7 @@ impl MddReader {
 
         let base_mdd = mdx_path.with_extension("mdd");
         if base_mdd.is_file() {
-            volumes.push(DictFileReader::open(&base_mdd)?);
+            volumes.push(LazyMddVolume::new(base_mdd));
         }
 
         // Probe numbered continuation volumes: `<stem>.1.mdd`, `<stem>.2.mdd`, ...
@@ -811,14 +1058,18 @@ impl MddReader {
                 if !candidate.is_file() {
                     break;
                 }
-                volumes.push(DictFileReader::open(&candidate)?);
+                volumes.push(LazyMddVolume::new(candidate));
             }
         }
 
         if volumes.is_empty() {
             Ok(None)
         } else {
-            Ok(Some(Self { volumes, canon_dir }))
+            Ok(Some(Self {
+                volumes,
+                canon_dir,
+                cache,
+            }))
         }
     }
 
@@ -828,7 +1079,7 @@ impl MddReader {
 
     pub fn clear_caches(&self) {
         for vol in &self.volumes {
-            vol.clear_caches();
+            vol.clear_and_unload();
         }
     }
 
@@ -842,9 +1093,10 @@ impl MddReader {
         // Standard MDict v1/v2 MDD keys begin with `\` and use `\` separators.
         let mdd_key = normalize_mdd_key(key);
         for vol in &self.volumes {
-            let matches = vol.find_matching_entries(&mdd_key, 1)?;
+            let reader = vol.get_or_open(&self.cache)?;
+            let matches = reader.find_matching_entries(&mdd_key, 1)?;
             if let Some(entry) = matches.into_iter().next() {
-                return Ok(Some(vol.read_record_resolved(entry.entry_no)?));
+                return Ok(Some(reader.read_record_resolved(entry.entry_no)?));
             }
         }
         Ok(None)
@@ -928,9 +1180,13 @@ pub struct MdxReader {
 
 impl MdxReader {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        Self::open_with_cache(path, BlockCache::default_standalone())
+    }
+
+    pub fn open_with_cache<P: AsRef<Path>>(path: P, cache: Arc<BlockCache>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let content = DictFileReader::open(&path)?;
-        let mdd = MddReader::open_for_mdx(&path)?;
+        let content = DictFileReader::open_with_cache(&path, Arc::clone(&cache))?;
+        let mdd = MddReader::open_for_mdx_with_cache(&path, cache)?;
         let canon_dir = path.parent().and_then(|d| std::fs::canonicalize(d).ok());
         let db_name = path
             .file_stem()
@@ -1096,8 +1352,8 @@ fn parse_key_block_infos(
         infos.push(KeyBlockInfo {
             entry_count,
             first_entry_no,
-            first_sort_key,
-            last_sort_key,
+            first_sort_key: first_sort_key.into_boxed_slice(),
+            last_sort_key: last_sort_key.into_boxed_slice(),
             comp_size,
             decomp_size,
             comp_offset,
@@ -1113,25 +1369,21 @@ fn parse_record_block_infos(
     data: &[u8],
     num_blocks: u64,
     is_v2: bool,
-) -> Result<(Vec<RecordBlockInfo>, u64)> {
+) -> Result<(Box<[(u64, u64)]>, u64)> {
     let mut r = SliceReader::new(data);
-    let mut infos = Vec::with_capacity((num_blocks as usize).min(65536));
+    let mut offsets = Vec::with_capacity((num_blocks as usize).min(65536).saturating_add(1));
     let mut comp_offset = 0u64;
     let mut decomp_offset = 0u64;
 
     for _ in 0..num_blocks {
         let comp_size = r.read_uint(is_v2)?;
         let decomp_size = r.read_uint(is_v2)?;
-        infos.push(RecordBlockInfo {
-            comp_size,
-            decomp_size,
-            comp_offset,
-            decomp_offset,
-        });
+        offsets.push((comp_offset, decomp_offset));
         comp_offset = checked_add(comp_offset, comp_size)?;
         decomp_offset = checked_add(decomp_offset, decomp_size)?;
     }
-    Ok((infos, decomp_offset))
+    offsets.push((comp_offset, decomp_offset));
+    Ok((offsets.into_boxed_slice(), decomp_offset))
 }
 
 #[inline]
@@ -1140,11 +1392,12 @@ fn checked_add(a: u64, b: u64) -> Result<u64> {
         .ok_or_else(|| MdxError::InvalidFormat("integer offset overflow".into()))
 }
 
-// Compile-time assertion: MdxReader MUST be Send + Sync so Lexilo can share
+// Compile-time assertion: BlockCache & MdxReader MUST be Send + Sync so Lexilo can share
 // loaded dictionaries concurrently across async commands and HTTP threads.
 #[allow(dead_code)]
 const fn assert_send_sync<T: Send + Sync>() {}
 const _: () = {
+    assert_send_sync::<BlockCache>();
     assert_send_sync::<DictFileReader>();
     assert_send_sync::<MddReader>();
     assert_send_sync::<MdxReader>();

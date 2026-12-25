@@ -12,4 +12,4 @@ pub mod sort_key;
 pub use error::{MdxError, Result};
 pub use header::{ContentType, DbHeader, Version};
 pub use html::MdxHtmlRewriter;
-pub use reader::{DictFileReader, KeyEntry, MddReader, MdxReader};
+pub use reader::{BlockCache, DictFileReader, KeyEntry, MddReader, MdxReader};
