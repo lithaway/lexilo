@@ -67,7 +67,11 @@ jobs:
         run: |
           set -euo pipefail
           VERSION=$(jq -r .version src-tauri/tauri.conf.json)
-          DEB_PATH=$(ls src-tauri/target/release/bundle/deb/lexilo_*_amd64.deb | head -n 1)
+          DEB_PATH=$(find target src-tauri/target -path '*/release/bundle/deb/lexilo_*_amd64.deb' 2>/dev/null | head -n 1)
+          if [ -z "$DEB_PATH" ]; then
+            echo "Could not find built .deb package" >&2
+            exit 1
+          fi
           DEB_NAME=$(basename "$DEB_PATH")
 
           mkdir -p arch-stage arch-dist
